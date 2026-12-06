@@ -139,7 +139,6 @@ fn setup(cx: &mut TestAppContext, loaded: bool) -> (Fixture, &mut VisualTestCont
         trigger.focus(window, cx);
     });
     root.update_in(vcx, |root, window, cx| root.open(window, cx));
-    // The opening focus lands two frames after the layer registered.
     for _ in 0..3 {
         vcx.run_until_parked();
         vcx.update(|window, cx| window.simulate_next_frame(cx));

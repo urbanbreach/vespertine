@@ -22,8 +22,8 @@
 //! are cancels (the cancel callback, never the confirm action); with Escape switched off the
 //! dialog still consumes the key so it never reaches the page. Focus returns on close to the
 //! explicit final focus, then the trigger if mounted, then the focus owner captured at open if
-//! still mounted, then the window's default (nothing focused), and only if focus is still inside
-//! the dialog or nowhere.
+//! still mounted, then the nearest remaining layer's scope or the window's default (nothing
+//! focused), and only if focus is still inside the dialog or nowhere.
 
 use super::model::{ActionKind, Activation, DialogAction, DialogModel, Dismissal, DismissalPolicy};
 use crate::controls::Button;
@@ -391,7 +391,7 @@ impl Dialog {
     }
 
     /// Opens the dialog: captures the focus owner (before the popup mounts), joins the
-    /// dismissal stack and focuses the popup (or the initial target) once it is attached.
+    /// dismissal stack and gives the popup (or the initial target) focus on its opening frame.
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.open.is_some() {
             return;

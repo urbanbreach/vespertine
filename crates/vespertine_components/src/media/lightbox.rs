@@ -7,8 +7,9 @@
 //!
 //! The layer is a CMP-002 floating layer: [`open_lightbox`] registers it on the window's
 //! dismissal stack (`floating::open_layer`), so Escape reaches it only while it is the top layer
-//! and a click closes it only while nothing was opened above it. Opening captures the focus owner
-//! and moves focus into the overlay; closing restores it (CMP-002 R9-R11).
+//! and a click closes it only while nothing was opened above it. The overlay has its own modal
+//! key scope. Opening captures the focus owner and moves focus into the overlay on its first
+//! frame; closing restores it (CMP-002 R9-R11).
 
 use super::viewer::ImageView;
 use crate::floating::{
@@ -79,7 +80,7 @@ pub struct Lightbox {
 
 /// An open full-view layer on the window's dismissal stack (CMP-002 R6-R11): Escape reaches it
 /// only while it is the top layer, a plain click closes it, and closing returns focus to the
-/// element that held it when the layer opened (or to the trigger when that is gone).
+/// element that held it when the layer opened (or to its trigger or parent layer when that is gone).
 #[derive(Clone)]
 pub struct LightboxLayer {
     layer: LayerHandle,
@@ -88,7 +89,7 @@ pub struct LightboxLayer {
 }
 
 /// Opens the full-view layer: joins the dismissal stack above everything already open and takes
-/// focus into `focus` once the overlay is attached. `trigger` is the owning control, the focus
+/// focus into `focus` on the opening frame. `trigger` is the owning control, the focus
 /// fallback when the captured focus owner is gone. `on_close` runs once for Escape, for a plain
 /// click and for [`dismiss_layer`](crate::floating::dismiss_layer); render [`lightbox`] with the
 /// returned handle for as long as the view is open.
@@ -218,7 +219,7 @@ impl RenderOnce for Lightbox {
                             ..tokens.scrim
                         })
                         .occlude()
-                        .key_context("MediaLightbox")
+                        .key_context("MediaLightbox ModalScope")
                         .track_focus(&focus)
                         .capture_any_mouse_down(move |event, _, _| {
                             if event.button == MouseButton::Left {

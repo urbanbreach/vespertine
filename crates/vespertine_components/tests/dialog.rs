@@ -14,6 +14,9 @@ use vespertine_components::dialog::{
     ActionKind, Dialog, DialogAction, DialogModel, DialogPart, DismissalPolicy, limits_following,
 };
 use vespertine_components::floating::{FocusTarget, MenuPart, TriggerBounds, layers};
+use vespertine_components::media::{
+    ImageView, LightboxLayer, PreviewTarget, lightbox, open_lightbox,
+};
 use vespertine_components::select::{Select, SelectOption};
 use vespertine_components::text::TextField;
 use vespertine_test_host::{HostOptions, PaintLog, TestHost, require_backend};
@@ -126,6 +129,7 @@ struct Spec {
     actions: Vec<DialogAction>,
     with_select: bool,
     with_field: bool,
+    with_lightbox: bool,
     with_trigger: bool,
     initial: Focus,
     last: Focus,
@@ -169,6 +173,7 @@ impl Spec {
             ],
             with_select: false,
             with_field: false,
+            with_lightbox: false,
             with_trigger: true,
             initial: Focus::Default,
             last: Focus::Default,
@@ -189,6 +194,57 @@ fn options(count: usize) -> Vec<SelectOption> {
     (0..count)
         .map(|ix| SelectOption::new(format!("opt{ix}"), format!("Option {ix}")))
         .collect()
+}
+
+struct NestedReview {
+    opener: FocusHandle,
+    focus: FocusHandle,
+    view: ImageView,
+    layer: Option<LightboxLayer>,
+}
+
+impl Render for NestedReview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(layer) = &self.layer {
+            // Opening replaces the thumbnail, so its focus handle is no longer mounted.
+            return lightbox(
+                PreviewTarget {
+                    name: "Review image".into(),
+                    image: None,
+                    natural_size: None,
+                    view: self.view.clone(),
+                    plate: None,
+                },
+                layer,
+            )
+            .into_any_element();
+        }
+        div()
+            .id("review-image")
+            .track_focus(&self.opener)
+            .role(Role::Button)
+            .aria_label("Review image")
+            .child("Review image")
+            .on_click(cx.listener(|this, _, window, cx| {
+                let review = cx.entity().downgrade();
+                this.layer = Some(open_lightbox(
+                    window,
+                    cx,
+                    &this.focus,
+                    None,
+                    move |_, cx| {
+                        if let Some(review) = review.upgrade() {
+                            review.update(cx, |review, cx| {
+                                review.layer = None;
+                                cx.notify();
+                            });
+                        }
+                    },
+                ));
+                cx.notify();
+            }))
+            .into_any_element()
+    }
 }
 
 fn fixture(spec: Spec) -> Fixture {
@@ -261,6 +317,14 @@ fn fixture(spec: Spec) -> Fixture {
                 dialog = dialog
                     .child(field.clone())
                     .default_action_field(field, window, cx);
+            }
+            if spec.with_lightbox {
+                dialog = dialog.child(cx.new(|cx| NestedReview {
+                    opener: cx.focus_handle(),
+                    focus: cx.focus_handle(),
+                    view: ImageView::new(),
+                    layer: None,
+                }));
             }
             dialog
         });
@@ -764,6 +828,56 @@ fn a_select_inside_the_dialog_is_contained_selects_without_closing_and_escapes_f
         .app()
         .update(|cx| select.read(cx).selected_id().map(|id| id.to_string()));
     assert_eq!(chosen.as_deref(), Some("opt0"));
+}
+
+#[test]
+fn nested_lightbox_escape_restores_the_parent_dialog_when_its_opener_unmounts() {
+    require_backend!();
+    let mut f = fixture(Spec {
+        with_field: true,
+        with_lightbox: true,
+        ..Spec::new()
+    });
+    f.open();
+    f.click_label("Review image");
+    assert!(
+        f.host
+            .painted_text()
+            .iter()
+            .any(|text| text == "Loading image")
+    );
+    let window = f.host.window();
+    let contexts = f
+        .host
+        .app()
+        .update_window(window, |_, window, _| window.context_stack())
+        .unwrap();
+    assert!(
+        contexts.iter().any(|context| {
+            context.contains("MediaLightbox") && context.contains(vespertine::MODAL_SCOPE_CONTEXT)
+        }),
+        "the lightbox, not the unmounted opener, owns the key route: {contexts:?}"
+    );
+
+    f.key("escape");
+    assert!(f.is_open(), "only the lightbox was dismissed");
+    assert!(
+        !f.host
+            .painted_text()
+            .iter()
+            .any(|text| text == "Loading image")
+    );
+    assert_eq!(f.focused_label().as_deref(), Some("Save changes?"));
+
+    let field = f.field();
+    let handle = f.host.app().update(|cx| field.read(cx).focus_handle(cx));
+    f.focus(&handle);
+    f.key("escape");
+    assert!(
+        !f.is_open(),
+        "ordinary Escape in a child text field dismisses the dialog"
+    );
+    assert_eq!(f.focused_label().as_deref(), Some("Open"));
 }
 
 #[test]
