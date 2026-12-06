@@ -332,30 +332,53 @@ fn double_and_triple_click_and_change_events() {
 
 #[test]
 fn copy_writes_the_joined_text_and_an_empty_selection_lets_the_key_propagate() {
+    let copy_key = if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    };
     let propagated = Rc::new(Cell::new(0));
     let focus: Rc<RefCell<Option<FocusHandle>>> = Rc::default();
+    let other_focus: Rc<RefCell<Option<FocusHandle>>> = Rc::default();
     let build: Build = {
         let propagated = propagated.clone();
         let focus = focus.clone();
+        let other_focus = other_focus.clone();
         Rc::new(move |_, cx| {
             let propagated = propagated.clone();
             let handle = focus
                 .borrow_mut()
                 .get_or_insert_with(|| cx.focus_handle())
                 .clone();
-            text_root(
-                div()
-                    .id("host")
-                    .track_focus(&handle)
-                    .size_full()
-                    .font_family("Noto Sans")
-                    .text_size(px(16.))
-                    .line_height(px(24.))
-                    .on_key_down(move |_, _, _| propagated.set(propagated.get() + 1))
-                    .child(RichText::new("a", "alpha beta"))
-                    .child(RichText::new("b", "gamma")),
-            )
-            .into_any_element()
+            let other = other_focus
+                .borrow_mut()
+                .get_or_insert_with(|| cx.focus_handle())
+                .clone();
+            div()
+                .size_full()
+                .relative()
+                .child(text_root(
+                    div()
+                        .id("host")
+                        .track_focus(&handle)
+                        .size_full()
+                        .font_family("Noto Sans")
+                        .text_size(px(16.))
+                        .line_height(px(24.))
+                        .on_key_down(move |_, _, _| propagated.set(propagated.get() + 1))
+                        .child(RichText::new("a", "alpha beta"))
+                        .child(RichText::new("b", "gamma")),
+                ))
+                .child(
+                    div()
+                        .id("other-editor")
+                        .track_focus(&other)
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .size(px(16.)),
+                )
+                .into_any_element()
         })
     };
     let mut harness = Harness::new(WIDTH, 200., build);
@@ -369,13 +392,25 @@ fn copy_writes_the_joined_text_and_an_empty_selection_lets_the_key_propagate() {
     harness.draw();
     // Without a selection the chord propagates to the focused host.
     assert!(
-        harness.key("ctrl-c"),
+        harness.key(copy_key),
         "an empty selection lets the key propagate"
     );
     assert_eq!(harness.clipboard_text(), None);
     assert_eq!(propagated.get(), 1);
     harness.drag(at(1., 12.), at(40., 36.));
-    // A drag blurs the focused control; refocus the host as an app would.
+    // A selected document does not steal Copy from a focused sibling outside its scope.
+    let other = other_focus.borrow().clone().unwrap();
+    harness
+        .cx
+        .update_window(harness.window.into(), |_, window, cx| {
+            other.focus(window, cx)
+        })
+        .unwrap();
+    harness.draw();
+    assert!(harness.key(copy_key));
+    assert_eq!(harness.clipboard_text(), None);
+
+    // A focused document descendant still follows the normal scoped copy path.
     harness
         .cx
         .update_window(harness.window.into(), |_, window, cx| {
@@ -383,7 +418,7 @@ fn copy_writes_the_joined_text_and_an_empty_selection_lets_the_key_propagate() {
         })
         .unwrap();
     harness.draw();
-    assert!(!harness.key("ctrl-c"), "the copy chord stops propagation");
+    assert!(!harness.key(copy_key), "the copy chord stops propagation");
     assert_eq!(harness.clipboard_text().as_deref(), Some("alpha beta\ngam"));
 }
 

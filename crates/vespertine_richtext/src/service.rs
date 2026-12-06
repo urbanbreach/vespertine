@@ -406,22 +406,36 @@ impl TextService {
             service.release(window, cx);
         });
 
-        let service = self.clone();
-        window.on_key_event(move |event: &KeyDownEvent, phase, _window, cx| {
-            if phase != DispatchPhase::Bubble {
-                return;
-            }
+        let is_copy = |event: &KeyDownEvent, phase| {
             let keystroke = &event.keystroke;
-            if keystroke.key == "c"
+            phase == DispatchPhase::Bubble
+                && keystroke.key == "c"
                 && keystroke.modifiers.secondary()
                 && !keystroke.modifiers.shift
                 && !keystroke.modifiers.alt
-                && let Some(text) = service.selected_text()
-            {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                cx.stop_propagation();
+        };
+        let service = self.clone();
+        window.on_key_event(move |event, phase, _, cx| {
+            if is_copy(event, phase) {
+                service.copy_selection(cx);
             }
         });
+
+        // A text drag blurs focus. With no focused node, the key path does not pass
+        // through this view. Never use the fallback when an editor or modal owns focus.
+        let service = self.clone();
+        window.on_root_key_event(move |event, phase, window, cx| {
+            if is_copy(event, phase) && window.focused(cx).is_none() {
+                service.copy_selection(cx);
+            }
+        });
+    }
+
+    fn copy_selection(&self, cx: &mut App) {
+        if let Some(text) = self.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.stop_propagation();
+        }
     }
 
     fn release(&self, window: &mut Window, cx: &mut App) {
