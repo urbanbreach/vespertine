@@ -5,7 +5,8 @@
 //! as a CMP-004 hover card, see [`BadgeCards`]),
 //! [`ActivityPill`] and [`CornerCountBadge`] with the count formatting policy, [`notice_chip`]
 //! (severity-tinted, selectable and copyable message), [`ReviewCard`] / [`ReviewDraft`] /
-//! [`CommentAdder`] (located header, clipped body, bounded draft in a CMP-008 text area) and the
+//! [`CommentAdder`] (located header, clipped body, bounded draft in a CMP-008 text area),
+//! [`LocalNotice`] (an owner-bound inline result), and the
 //! checklist source cache ([`ListCache`]; the checklist panel is
 //! [`StatusSection`](crate::status::StatusSection)). They expose owner-provided callbacks and
 //! slots and know nothing about the application's domain data. Colors come from [`BadgeTokens`]
@@ -35,7 +36,7 @@ pub use count::{
 pub use icons::{
     ICON_COMMENT, ICON_COPY, ICON_EDIT, ICON_PLUS, ICON_REMOVE, ICON_WARNING, IconAssets,
 };
-pub use notice::{NoticeAction, NoticeVariant, Severity, notice_chip};
+pub use notice::{LocalNotice, NoticeAction, NoticeVariant, Severity, notice_chip};
 pub use review::{
     CardCallbacks, Column, CommentAdder, CommentContent, DRAFT_HEIGHT, DRAFT_INPUT_HEIGHT,
     DRAFT_TEXT_SIZE, ReviewCard, ReviewDraft, card_body_lines, card_height, draft_input,

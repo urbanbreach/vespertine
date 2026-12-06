@@ -3,8 +3,9 @@
 use std::rc::Rc;
 
 use vespertine::{
-    App, ClickEvent, ClipboardItem, Div, FontWeight, Hsla, InteractiveElement, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px, svg,
+    App, ClickEvent, ClipboardItem, Context, Div, FontWeight, Hsla, InteractiveElement,
+    IntoElement, ParentElement, Render, Role, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, Window, div, px, svg,
 };
 use vespertine_richtext::RichText;
 
@@ -67,6 +68,71 @@ impl NoticeAction {
             label: label.into(),
             on_click: Rc::new(handler),
         }
+    }
+}
+
+/// An inline result slot owned by a project, document, conversation, or other local view.
+///
+/// Create and retain a separate entity for each owner. Capture its weak handle when starting
+/// asynchronous work, then update that handle on completion, not the current view's slot.
+/// Mount only the active owner's slot. The result stays with its original owner until it is
+/// cleared, replaced, or dropped. It is never sent to toast or desktop notification delivery,
+/// or written to history.
+#[derive(Default)]
+pub struct LocalNotice {
+    current: Option<LocalMessage>,
+}
+
+struct LocalMessage {
+    severity: Severity,
+    label: SharedString,
+    message: SharedString,
+}
+
+impl LocalNotice {
+    /// Replaces the owner's current notice with a user-facing summary, not a raw backend error.
+    pub fn show(
+        &mut self,
+        severity: Severity,
+        label: impl Into<SharedString>,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.current = Some(LocalMessage {
+            severity,
+            label: label.into(),
+            message: message.into(),
+        });
+        cx.notify();
+    }
+
+    /// Clears the notice without saving a copy.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        if self.current.take().is_some() {
+            cx.notify();
+        }
+    }
+}
+
+impl Render for LocalNotice {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().children(self.current.as_ref().map(|current| {
+            let role = if current.severity == Severity::Error {
+                Role::Alert
+            } else {
+                Role::Status
+            };
+            notice_chip(
+                format!("local-notice-{}", cx.entity_id()),
+                &BadgeTokens::current(cx),
+                current.severity,
+                current.label.clone(),
+                current.message.clone(),
+                NoticeVariant::Plain,
+                None,
+            )
+            .role(role)
+        }))
     }
 }
 

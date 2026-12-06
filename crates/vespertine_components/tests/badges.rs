@@ -4,20 +4,22 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use futures::channel::oneshot;
 use vespertine::{
     AnyElement, AppContext as _, Bounds, Context, Entity, Focusable, InteractiveElement,
     IntoElement, ParentElement, Pixels, Render, SharedString, StatefulInteractiveElement, Styled,
-    Window, canvas, div, px, rgb,
+    TestAppContext, VisualTestContext, Window, canvas, div, px, rgb,
 };
 use vespertine_components::badges::{
     BADGE_HEIGHT, BadgeCards, BadgeDescriptor, BadgeTokens, CardCallbacks, CommentContent,
-    DRAFT_HEIGHT, DRAFT_INPUT_HEIGHT, DetailRow, ICON_COMMENT, IconAssets, NoticeAction,
-    NoticeVariant, Severity, card_height, draft_input, notice_chip, render_adder, render_badge,
-    render_card, render_draft,
+    DRAFT_HEIGHT, DRAFT_INPUT_HEIGHT, DetailRow, ICON_COMMENT, IconAssets, LocalNotice,
+    NoticeAction, NoticeVariant, Severity, card_height, draft_input, notice_chip, render_adder,
+    render_badge, render_card, render_draft,
 };
 use vespertine_components::dialog::Dialog;
 use vespertine_components::text::{TextArea, area::CHROME_PADDING_Y};
-use vespertine_richtext::text_root;
+use vespertine_components::toast;
+use vespertine_richtext::{TextService, text_root};
 use vespertine_test_host::{DEFAULT_SCALE_FACTOR, HostOptions, TestHost};
 
 mod controls_support;
@@ -460,11 +462,84 @@ fn notice_copy_and_retry_are_tab_stops_activated_by_enter_and_space() {
         .app()
         .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
     assert_eq!(copied.as_deref(), Some("Lorem ipsum"));
+    assert_eq!(retried.get(), 0, "copy must not activate Retry");
     host.focus_next().expect("focus");
     host.key_down("space", false, None).expect("key");
     host.key_up("space", None).expect("key");
     host.flush();
     assert_eq!(retried.get(), 1);
+}
+
+#[vespertine::test]
+fn a_delayed_notice_follows_its_owner_without_entering_global_delivery(cx: &mut TestAppContext) {
+    const PRIVATE_RESULT: &str = "The private draft could not be renamed";
+    struct Owners {
+        slots: [Entity<LocalNotice>; 2],
+        active: usize,
+    }
+
+    impl Render for Owners {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            text_root(div().size_full().child(self.slots[self.active].clone()))
+        }
+    }
+
+    let (root, cx) = cx.add_window_view(|_, cx| Owners {
+        slots: std::array::from_fn(|_| cx.new(|_| LocalNotice::default())),
+        active: 0,
+    });
+    let (ready, result) = oneshot::channel();
+    cx.update(|_, app| {
+        toast::info(app, "Public notification");
+        let owner = root.read(app).slots[0].downgrade();
+        app.spawn(async move |cx| {
+            let message = result.await.expect("completion from the test");
+            let _ = owner.update(cx, |notice, cx| {
+                notice.show(Severity::Error, "Rename failed", message, cx);
+            });
+        })
+        .detach();
+    });
+    cx.run_until_parked();
+
+    let displayed = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, app| {
+            TextService::of(window, app)
+                .painted_text()
+                .iter()
+                .any(|run| run.text == PRIVATE_RESULT)
+        })
+    };
+    let switch_to = |cx: &mut VisualTestContext, active| {
+        root.update(cx, |root, cx| {
+            root.active = active;
+            cx.notify();
+        });
+    };
+    let global_is_public_only = |cx: &mut VisualTestContext| {
+        let global = cx.update(|_, app| toast::live_messages(app));
+        assert_eq!(global, [SharedString::from("Public notification")]);
+    };
+    assert!(!displayed(cx), "the operation is still pending");
+    switch_to(cx, 1);
+    ready.send(PRIVATE_RESULT).unwrap();
+    assert!(!displayed(cx), "the other owner must not see the result");
+    global_is_public_only(cx);
+    switch_to(cx, 0);
+    assert!(displayed(cx), "the original owner receives the result");
+    global_is_public_only(cx);
+
+    root.update(cx, |root, cx| {
+        root.slots[0].update(cx, LocalNotice::clear);
+    });
+    switch_to(cx, 1);
+    switch_to(cx, 0);
+    assert!(
+        !displayed(cx),
+        "returning to the owner must not restore a cleared result"
+    );
+    global_is_public_only(cx);
 }
 
 #[test]
