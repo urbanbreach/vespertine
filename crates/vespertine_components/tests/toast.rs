@@ -2,13 +2,15 @@
 //! deferred error publication, semantics and placement.
 
 use vespertine::{
-    Bounds, Context, IntoElement, Modifiers, MotionClock, MouseButton, ParentElement, Pixels,
-    Point, Render, Styled, TestAppContext, VisualTestContext, Window, div, point, px, size,
+    Bounds, ClipboardItem, Context, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers,
+    MotionClock, MouseButton, ParentElement, Pixels, Point, Render, Styled, TestAppContext,
+    VisualTestContext, Window, div, point, px, size,
 };
 use vespertine_components::toast::{
-    self, ToastKind, live_messages, render_toaster, scheduled_wakeup, take_error, update_queue,
-    with_queue,
+    self, ToastCopy, ToastKind, live_messages, render_toaster, scheduled_wakeup, take_error,
+    update_queue, with_queue,
 };
+use vespertine_richtext::{TextService, text_root};
 
 struct Root {
     pending_error: Option<String>,
@@ -20,7 +22,7 @@ impl Render for Root {
         if self.take_in_render {
             take_error(&mut self.pending_error, cx);
         }
-        div().size_full().children(render_toaster(window, cx))
+        text_root(div().size_full().children(render_toaster(window, cx)))
     }
 }
 
@@ -446,6 +448,99 @@ fn cards_expose_alert_and_status_roles_and_the_stack_a_stable_selector(cx: &mut 
         "the stack carries a stable accessibility id"
     );
     assert!(cx.debug_bounds("toast-stack").is_some());
+}
+
+#[vespertine::test]
+fn a_wrapped_command_can_be_selected_or_copied_without_activating_the_toast(
+    cx: &mut TestAppContext,
+) {
+    const COMMAND: &str =
+        "printf '%s\\n' 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let cx = setup(cx, false);
+    resize(cx, 305.0, 400.0);
+    cx.update(|window, app| {
+        app.set_reduce_motion(true);
+        window.set_a11y_active_for_tests(true);
+        app.write_to_clipboard(ClipboardItem::new_string("before".to_owned()));
+        toast::show_copyable(
+            app,
+            ToastKind::Info,
+            "Update instructions",
+            ToastCopy::new("Copy command", COMMAND),
+        );
+    });
+    redraw(cx);
+    redraw(cx);
+    let id = card_ids(cx)[0];
+    let text = cx.debug_bounds(&format!("toast-text:{id}")).unwrap();
+    assert!(text.size.height >= px(36.), "the receipt must soft-wrap");
+    let start = point(text.left() + px(0.5), text.top() + px(9.));
+    let end = point(text.right() - px(0.5), text.bottom() - px(9.));
+    let read_clipboard = |cx: &mut VisualTestContext| {
+        cx.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()))
+    };
+
+    cx.simulate_mouse_move(start, None, Modifiers::none());
+    cx.simulate_click(start, Modifiers::none());
+    assert_eq!(read_clipboard(cx).as_deref(), Some("before"));
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    let selected = cx.update(|window, app| TextService::of(window, app).selected_text());
+    assert_eq!(
+        selected.as_deref(),
+        Some(COMMAND),
+        "drag selects the command"
+    );
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-c"
+    } else {
+        "ctrl-c"
+    });
+    assert_eq!(read_clipboard(cx).as_deref(), Some(COMMAND));
+    assert!(!closing(cx, id), "a selection drag is not a swipe");
+
+    let tree = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("an accessibility tree");
+    let tree: serde_json::Value = serde_json::from_str(&tree).expect("json");
+    assert!(tree["nodes"].as_object().unwrap().values().any(|node| {
+        node["aria"]["role"] == "Button" && node["aria"]["label"] == "Copy command"
+    }));
+
+    // Pointer activation of the control copies only the command and leaves the notice in place.
+    let button = cx
+        .debug_bounds(&format!("toast-copy:{id}"))
+        .unwrap()
+        .center();
+    cx.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string("before".to_owned())));
+    cx.simulate_mouse_move(button, None, Modifiers::none());
+    cx.simulate_click(button, Modifiers::none());
+    assert_eq!(read_clipboard(cx).as_deref(), Some(COMMAND));
+    assert!(!closing(cx, id));
+
+    // Reach a covered copy control via the Notifications group without hovering the stack.
+    cx.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
+    cx.update(|window, app| window.blur(app));
+    publish(cx, ToastKind::Success, "Another notice");
+    redraw(cx);
+    cx.update(|window, app| window.focus_next(app));
+    redraw(cx);
+    cx.update(|window, app| {
+        window.focus_next(app);
+        app.write_to_clipboard(ClipboardItem::new_string("before".to_owned()));
+    });
+    redraw(cx);
+    set_time(cx, 6500.);
+    let enter = Keystroke::parse("enter").unwrap();
+    cx.simulate_event(KeyDownEvent {
+        keystroke: enter.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(KeyUpEvent { keystroke: enter });
+    assert_eq!(read_clipboard(cx).as_deref(), Some(COMMAND));
+    assert!(!closing(cx, id));
 }
 
 #[vespertine::test]

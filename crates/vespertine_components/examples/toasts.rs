@@ -4,6 +4,8 @@
 //! to publish more: hover the stack to pause every countdown and fan the cards out, drag a card to
 //! the right past 45 px to dismiss it, deactivate the window to pause the countdowns. "Pending
 //! error" fills a view's pending-error slot, which `take_error` publishes on the next turn.
+//! "Copy example" shows a selectable command with a 64-character receipt. Its copy control
+//! writes the command verbatim and never runs it.
 //!
 //! With `TOASTS_SCRIPT=1` the example runs the acceptance script with synthesized input and exits
 //! 0 when every check passes (1 otherwise): the three start-up notices are live in order and the
@@ -26,9 +28,10 @@ use vespertine::{
 };
 use vespertine_components::{
     nav_theme::NavTheme,
-    toast::{self, ToastKind, render_toaster, take_error},
+    toast::{self, ToastCopy, ToastKind, render_toaster, take_error},
 };
 use vespertine_platform::application;
+use vespertine_richtext::text_root;
 
 const BUTTON: (f32, f32) = (112.0, 30.0);
 const BUTTON_GAP: f32 = 6.0;
@@ -109,7 +112,7 @@ impl Render for Example {
                 this.pending_error = Some("Raised from a pending-error slot".into());
                 cx.notify();
             }));
-        div()
+        let page = div()
             .size_full()
             .flex()
             .flex_col()
@@ -124,7 +127,19 @@ impl Render for Example {
                     .child("Toasts stack in the bottom-right corner. Hover to pause and fan out; swipe right to dismiss."),
             )
             .child(buttons)
-            .children(render_toaster(window, cx))
+            .child(button("Copy example", cx, |_, _, cx| {
+                toast::show_copyable(
+                    cx,
+                    ToastKind::Info,
+                    "Example update command",
+                    ToastCopy::new(
+                        "Copy command",
+                        "printf '%s\\n' 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    ),
+                );
+            }))
+            .children(render_toaster(window, cx));
+        text_root(page)
     }
 }
 

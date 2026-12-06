@@ -1,14 +1,19 @@
 //! The toast host (CMP-018 R4-R6, R12-R14): the process-wide queue as an application global, the
 //! publishing functions and the per-window host element.
 
-use super::model::{CardFrame, OVERLAY_PRIORITY, ToastKind, ToastQueue, WakePlan, stack_frame};
+use super::model::{
+    CardFrame, OVERLAY_PRIORITY, ToastCopy, ToastKind, ToastQueue, WakePlan, stack_frame,
+};
+use crate::controls::Button;
 use crate::nav_theme::NavTheme;
 use std::time::Duration;
+use vespertine::prelude::FluentBuilder;
 use vespertine::{
-    AnyElement, App, Global, Hsla, InteractiveElement, IntoElement, MotionClock, MouseButton,
-    ParentElement, PathBuilder, Role, SharedString, StatefulInteractiveElement, Styled, Task,
-    Window, anchored, canvas, deferred, div, point, px,
+    AnyElement, App, ClipboardItem, Div, Global, Hsla, InteractiveElement, IntoElement,
+    MotionClock, MouseButton, Outline, ParentElement, PathBuilder, Role, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Task, Window, anchored, canvas, deferred, div, point, px,
 };
+use vespertine_richtext::{RichText, text_layer};
 
 /// The queue and its single wake-up timer, stored as the application global.
 #[derive(Default)]
@@ -30,6 +35,31 @@ pub fn show(cx: &mut App, kind: ToastKind, message: impl Into<SharedString>) {
         .queue
         .publish(kind, &message, now);
     if published.is_some() {
+        cx.refresh_windows();
+    }
+}
+
+/// Publishes a notice with a separate, copy-only text block (for example a shell command).
+/// The button copies only [`ToastCopy::text`], verbatim. It does not interpret or run it.
+/// Mount the window's content in [`vespertine_richtext::text_root`] for mouse selection and
+/// the usual copy shortcut; the button also works without a text root.
+///
+/// Like [`show`], this broadcasts to every mounted toaster. Keep private or owner-specific
+/// results in a [`crate::badges::LocalNotice`] instead.
+pub fn show_copyable(
+    cx: &mut App,
+    kind: ToastKind,
+    message: impl Into<SharedString>,
+    copy: ToastCopy,
+) {
+    let message: SharedString = message.into();
+    let now = MotionClock::now_ms(cx);
+    if cx
+        .default_global::<ToastState>()
+        .queue
+        .publish_copyable(kind, &message, copy, now)
+        .is_some()
+    {
         cx.refresh_windows();
     }
 }
@@ -99,17 +129,38 @@ pub fn render_toaster(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
     }
     let now = MotionClock::now_ms(cx);
     let reduced = cx.reduce_motion();
+    let mut live = cx
+        .global::<ToastState>()
+        .queue
+        .toasts()
+        .iter()
+        .rev()
+        .filter(|toast| !toast.is_closing());
+    let front_copy = live.next().is_some_and(|toast| toast.copy.is_some());
+    let covered_copy = live.any(|toast| toast.copy.is_some());
+    let has_copy = front_copy || covered_copy;
+    let focus = has_copy.then(|| {
+        window
+            .use_keyed_state("toast-stack-focus", cx, |_, cx| cx.focus_handle())
+            .read(cx)
+            .clone()
+    });
     let active = window.is_window_active();
+    let focused = active
+        && focus
+            .as_ref()
+            .is_some_and(|focus| focus.contains_focused(window, cx));
     let theme = NavTheme::of(cx);
     let viewport = window.viewport_size();
     let (frame, plan) = {
         let state = cx.global_mut::<ToastState>();
+        state.queue.set_focused(focused, now, reduced);
         state.queue.tick(now, active);
         if state.queue.is_empty() {
             state.wake = None;
             return None;
         }
-        let frame = state.queue.frame(now, reduced);
+        let frame = state.queue.frame(now, reduced || focused);
         let plan = state.queue.plan(&frame);
         (frame, plan)
     };
@@ -131,7 +182,7 @@ pub fn render_toaster(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         .cards
         .iter()
         .filter(|card| !card.skipped)
-        .map(|card| card_element(card, width, &theme).into_any_element())
+        .map(|card| card_element(card, width, frame.fan, &theme).into_any_element())
         .collect();
     let stack = div()
         .id("toast-stack")
@@ -143,6 +194,13 @@ pub fn render_toaster(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
         .relative()
         .w(px(width))
         .h(px(height))
+        .when_some(focus, |stack, focus| {
+            // Tab directly to a front copy button, or enter the group to reveal covered cards.
+            let ring = theme.accent;
+            stack
+                .track_focus(&focus.tab_stop(covered_copy))
+                .focus_visible(move |style| style.outline(Outline::new(px(1.), ring, px(2.))))
+        })
         .on_hover(move |hovered, _window, cx| {
             let now = MotionClock::now_ms(cx);
             let reduced = cx.reduce_motion();
@@ -150,6 +208,11 @@ pub fn render_toaster(window: &mut Window, cx: &mut App) -> Option<AnyElement> {
             cx.refresh_windows();
         })
         .children(cards);
+    let stack = if has_copy {
+        text_layer(stack).into_any_element()
+    } else {
+        stack.into_any_element()
+    };
     Some(
         deferred(
             anchored()
@@ -180,7 +243,12 @@ fn schedule_wakeup(cx: &mut App, deadline: f64, now: f64) {
     cx.global_mut::<ToastState>().wake = Some((deadline, task));
 }
 
-fn card_element(card: &CardFrame, stack_width: f32, theme: &NavTheme) -> impl IntoElement {
+fn card_element(
+    card: &CardFrame,
+    stack_width: f32,
+    fan: f32,
+    theme: &NavTheme,
+) -> impl IntoElement {
     let id = card.id;
     let role = if card.kind == ToastKind::Error {
         Role::Alert
@@ -192,7 +260,13 @@ fn card_element(card: &CardFrame, stack_width: f32, theme: &NavTheme) -> impl In
         ToastKind::Success => theme.success,
         ToastKind::Info => theme.muted,
     };
-    let kind = card.kind;
+    let summary = div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(10.))
+        .child(kind_icon(card.kind, icon_color))
+        .child(div().flex_1().min_w_0().child(card.message.clone()));
     let content = div()
         .absolute()
         .top(px(0.))
@@ -201,18 +275,21 @@ fn card_element(card: &CardFrame, stack_width: f32, theme: &NavTheme) -> impl In
         .px(px(14.))
         .py(px(13.))
         .flex()
-        .flex_row()
-        .items_start()
-        .gap(px(10.))
-        .child(kind_icon(kind, icon_color))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(13.))
-                .text_color(theme.text)
-                .child(card.message.clone()),
-        )
+        .flex_col()
+        .whitespace_normal()
+        .text_size(px(13.))
+        .text_color(theme.text)
+        .gap(px(8.))
+        .child(if card.copy.is_some() {
+            // A drag on the text selects it. Only the summary handles swipe dismissal.
+            swipeable(summary.id("toast-swipe"), id).into_any_element()
+        } else {
+            summary.into_any_element()
+        })
+        .children(card.copy.as_ref().map(|copy| {
+            let interactive = !card.closing && (card.depth == 0 || fan == 1.0);
+            copy_block(copy, id, interactive)
+        }))
         .child(
             canvas(
                 move |bounds, _window, cx| {
@@ -243,6 +320,44 @@ fn card_element(card: &CardFrame, stack_width: f32, theme: &NavTheme) -> impl In
         .border_color(theme.popup_border)
         .bg(theme.popup_surface)
         .opacity(card.opacity)
+        .when(card.copy.is_none(), |card| swipeable(card, id))
+        .child(content)
+}
+
+fn copy_block(copy: &ToastCopy, id: u64, interactive: bool) -> impl IntoElement {
+    let text = RichText::new("copy-text", copy.text.clone());
+    let text = if interactive { text } else { text.chrome() };
+    let copied = copy.text.clone();
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .min_w_0()
+                .line_height(px(18.))
+                .debug_selector(move || format!("toast-text:{id}"))
+                .child(text),
+        )
+        .child(
+            div()
+                .self_start()
+                .debug_selector(move || format!("toast-copy:{id}"))
+                .child(
+                    Button::new("copy")
+                        .label(copy.label.clone())
+                        .disabled(!interactive)
+                        .h(px(26.))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.write_to_clipboard(ClipboardItem::new_string(copied.to_string()));
+                        }),
+                ),
+        )
+}
+
+fn swipeable(surface: Stateful<Div>, id: u64) -> Stateful<Div> {
+    surface
         // A swipe keeps the pointer while the button is held, so a move that leaves the card
         // (a fast flick) still updates the displacement and the release still counts.
         .capture_pointer()
@@ -263,7 +378,6 @@ fn card_element(card: &CardFrame, stack_width: f32, theme: &NavTheme) -> impl In
         .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
             release(id, window, cx)
         })
-        .child(content)
 }
 
 fn release(id: u64, window: &mut Window, cx: &mut App) {

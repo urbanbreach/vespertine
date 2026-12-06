@@ -2,6 +2,8 @@
 //! the stack geometry, the retargetable glides and the swipe policy. Time is an explicit
 //! millisecond argument everywhere, so every rule is testable with a controllable clock.
 
+use std::sync::Arc;
+
 use vespertine::SharedString;
 
 /// Remaining lifetime of a fresh (or restarted) notice.
@@ -42,6 +44,25 @@ pub enum ToastKind {
     Success,
     /// Neutral information.
     Info,
+}
+
+/// Plain text displayed in a notice with a copy-only control, not an activation callback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToastCopy {
+    /// The visible and accessible button name, for example "Copy command".
+    pub label: SharedString,
+    /// The exact text to show and copy, including whitespace.
+    pub text: Arc<str>,
+}
+
+impl ToastCopy {
+    /// Pairs the exact text with its copy button's name.
+    pub fn new(label: impl Into<SharedString>, text: impl Into<Arc<str>>) -> Self {
+        Self {
+            label: label.into(),
+            text: text.into(),
+        }
+    }
 }
 
 /// The easing curve `cubic-bezier(0.215, 0.61, 0.355, 1)` of every glide, entry and fan-out.
@@ -138,6 +159,8 @@ pub struct Toast {
     pub kind: ToastKind,
     /// The trimmed message.
     pub message: SharedString,
+    /// The optional copyable text.
+    pub copy: Option<ToastCopy>,
     /// Creation time.
     pub created_ms: f64,
     remaining_ms: f64,
@@ -286,6 +309,8 @@ pub struct CardFrame {
     pub kind: ToastKind,
     /// Message.
     pub message: SharedString,
+    /// The optional copyable text.
+    pub copy: Option<ToastCopy>,
     /// Depth in the live ordering (closing cards use 0).
     pub depth: usize,
     /// Whether the card is closing.
@@ -324,6 +349,7 @@ pub struct ToastQueue {
     toasts: Vec<Toast>,
     next_id: u64,
     hovered: bool,
+    focused: bool,
     active: bool,
     fan: Glide,
 }
@@ -341,6 +367,7 @@ impl ToastQueue {
             toasts: Vec::new(),
             next_id: 1,
             hovered: false,
+            focused: false,
             active: true,
             fan: Glide::at(0.0),
         }
@@ -352,11 +379,33 @@ impl ToastQueue {
     /// restarts (running unless the stack is hovered). Returns the identity of the added or
     /// refreshed notice.
     pub fn publish(&mut self, kind: ToastKind, message: &str, now_ms: f64) -> Option<u64> {
+        self.push(kind, message, None, now_ms)
+    }
+
+    /// Publishes a notice with separately displayed, copyable text. Duplicates must match
+    /// both the summary and the copy payload.
+    pub fn publish_copyable(
+        &mut self,
+        kind: ToastKind,
+        message: &str,
+        copy: ToastCopy,
+        now_ms: f64,
+    ) -> Option<u64> {
+        self.push(kind, message, Some(copy), now_ms)
+    }
+
+    fn push(
+        &mut self,
+        kind: ToastKind,
+        message: &str,
+        copy: Option<ToastCopy>,
+        now_ms: f64,
+    ) -> Option<u64> {
         let message = message.trim();
         if message.is_empty() {
             return None;
         }
-        let runs = !self.hovered && self.active;
+        let runs = self.countdowns_running();
         if let Some(front) = self
             .toasts
             .iter_mut()
@@ -364,6 +413,7 @@ impl ToastQueue {
             .find(|toast| !toast.is_closing())
             && front.kind == kind
             && front.message.as_ref() == message
+            && front.copy == copy
         {
             front.remaining_ms = LIFETIME_MS;
             front.running_since = runs.then_some(now_ms);
@@ -375,6 +425,7 @@ impl ToastQueue {
             id,
             kind,
             message: message.to_owned().into(),
+            copy,
             created_ms: now_ms,
             remaining_ms: LIFETIME_MS,
             running_since: runs.then_some(now_ms),
@@ -425,13 +476,33 @@ impl ToastQueue {
             return;
         }
         self.hovered = hovered;
+        self.update_pause_and_fan(now_ms, reduced_motion);
+    }
+
+    /// Like hovering, keyboard focus holds the stack open, including its covered copy controls.
+    pub(super) fn set_focused(&mut self, focused: bool, now_ms: f64, reduced_motion: bool) {
+        if self.focused != focused {
+            self.focused = focused;
+            self.update_pause_and_fan(now_ms, reduced_motion);
+        }
+    }
+
+    fn update_pause_and_fan(&mut self, now_ms: f64, reduced_motion: bool) {
         self.sync_running(now_ms);
-        self.fan
-            .retarget(if hovered { 1.0 } else { 0.0 }, now_ms, reduced_motion);
+        if self.focused {
+            self.fan = Glide::at(1.0);
+        } else {
+            self.fan
+                .retarget(if self.hovered { 1.0 } else { 0.0 }, now_ms, reduced_motion);
+        }
+    }
+
+    fn countdowns_running(&self) -> bool {
+        self.active && !self.hovered && !self.focused
     }
 
     fn sync_running(&mut self, now_ms: f64) {
-        let runs = !self.hovered && self.active;
+        let runs = self.countdowns_running();
         for toast in &mut self.toasts {
             if toast.is_closing() {
                 continue;
@@ -447,7 +518,7 @@ impl ToastQueue {
     /// Advances the queue at `now_ms` for a window whose activity is `window_active`: applies
     /// the pause gating, begins closing notices whose running interval reached their
     /// remaining lifetime, removes notices 200 ms after they began closing, and resets the
-    /// hover and fan-out state when the queue becomes empty.
+    /// hover, focus and fan-out state when the queue becomes empty.
     pub fn tick(&mut self, now_ms: f64, window_active: bool) {
         self.active = window_active;
         self.sync_running(now_ms);
@@ -465,6 +536,7 @@ impl ToastQueue {
             .retain(|toast| toast.closing_at.is_none_or(|at| now_ms - at < EXIT_MS));
         if self.toasts.is_empty() {
             self.hovered = false;
+            self.focused = false;
             self.fan = Glide::at(0.0);
         }
     }
@@ -638,6 +710,7 @@ impl ToastQueue {
                 id: toast.id,
                 kind: toast.kind,
                 message: toast.message.clone(),
+                copy: toast.copy.clone(),
                 depth,
                 closing,
                 bottom,
@@ -744,6 +817,24 @@ mod tests {
                 .toasts()
                 .windows(2)
                 .all(|pair| pair[0].id < pair[1].id)
+        );
+    }
+
+    #[test]
+    fn different_copy_payloads_do_not_coalesce_under_the_same_summary() {
+        let mut queue = ToastQueue::new();
+        let first = ToastCopy::new("Copy command", "example --receipt first");
+        let second = ToastCopy::new("Copy command", "example --receipt second");
+        let first_id = queue
+            .publish_copyable(ToastKind::Info, "Update staged", first, 0.0)
+            .unwrap();
+        let second_id = queue
+            .publish_copyable(ToastKind::Info, "Update staged", second.clone(), 100.0)
+            .unwrap();
+        assert_ne!(first_id, second_id);
+        assert_eq!(
+            queue.publish_copyable(ToastKind::Info, "Update staged", second, 200.0),
+            Some(second_id)
         );
     }
 
