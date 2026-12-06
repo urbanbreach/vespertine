@@ -136,6 +136,23 @@ impl MarkdownDocument {
         self.inner.borrow().parser.tree().to_vec()
     }
 
+    /// Visits searchable groups in the same canonical or repaired tree the view renders with
+    /// `options`, without cloning the tree, mounting elements, or shaping text.
+    ///
+    /// See [`Block::visit_display_text`] for group boundaries and media fallbacks.
+    pub fn visit_display_text(&self, options: &MarkdownOptions, mut visit: impl FnMut(&str)) {
+        let inner = self.inner.borrow();
+        if options.streaming {
+            for block in inner.parser.display_tree().iter() {
+                block.visit_display_text(options, &mut visit);
+            }
+        } else {
+            for block in inner.parser.tree() {
+                block.visit_display_text(options, &mut visit);
+            }
+        }
+    }
+
     /// Bytes the last append or replace parsed.
     pub fn last_parse_bytes(&self) -> usize {
         self.inner.borrow().parser.last_parse_bytes()

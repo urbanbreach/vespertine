@@ -3,6 +3,8 @@
 
 use std::ops::Range;
 
+use super::{flatten::visit_inline_text, options::MarkdownOptions};
+
 /// The destination of a link whose target has not streamed in yet (R17): styled as a link, never
 /// activatable.
 pub const PENDING_LINK: &str = "pending-link:";
@@ -176,6 +178,71 @@ pub struct Block {
     pub range: Range<usize>,
     /// What the block is.
     pub kind: BlockKind,
+}
+
+impl Block {
+    /// Visits the block's nonempty searchable text groups, in paint order, without mounting it.
+    ///
+    /// Feed each group separately to a [`vespertine_richtext::search::GroupMatcher`]. A group may
+    /// span styles and link labels, but not distinct paragraphs, table cells or code lines.
+    /// Offsets are bytes within the supplied group, not offsets into the Markdown source.
+    ///
+    /// As in the renderer, decorations and link destinations are not text; checkbox options and
+    /// formula presentation affect the result. The visitor uses built-in fallbacks for media
+    /// (the image label or fence source). If an owner substitutes custom media or appends other
+    /// row content, it owns the corresponding search projection.
+    pub fn visit_display_text(&self, options: &MarkdownOptions, mut visit: impl FnMut(&str)) {
+        self.visit_text(options, &mut visit);
+    }
+
+    fn visit_text(&self, options: &MarkdownOptions, visit: &mut impl FnMut(&str)) {
+        let inline = |runs: &[Run], hide_task_marker, visit: &mut _| {
+            visit_inline_text(
+                runs,
+                hide_task_marker,
+                #[cfg(feature = "math")]
+                &options.math,
+                visit,
+            );
+        };
+        match &self.kind {
+            BlockKind::Paragraph(runs) => inline(runs, options.task.is_some(), visit),
+            BlockKind::Heading { runs, .. } => inline(runs, false, visit),
+            BlockKind::Table { header, rows, .. } => {
+                for cell in header.iter().chain(rows.iter().flatten()) {
+                    inline(cell, false, visit);
+                }
+            }
+            BlockKind::Quote(children) => {
+                for child in children {
+                    child.visit_text(options, visit);
+                }
+            }
+            BlockKind::List { items, .. } => {
+                for child in items.iter().flat_map(|item| &item.blocks) {
+                    child.visit_text(options, visit);
+                }
+            }
+            BlockKind::Rule => {}
+            BlockKind::Code { code, .. } => visit_code_lines(code, visit),
+            BlockKind::DisplayMath(formula) => {
+                #[cfg(feature = "math")]
+                if let crate::math::Presentation::Formula { slot, .. } =
+                    crate::math::present_display(&formula.tex, &options.math)
+                {
+                    visit(&slot);
+                    return;
+                }
+                visit_code_lines(&formula.tex, visit);
+            }
+        }
+    }
+}
+
+fn visit_code_lines(code: &str, visit: &mut impl FnMut(&str)) {
+    for line in code.lines().filter(|line| !line.is_empty()) {
+        visit(line);
+    }
 }
 
 impl BlockKind {

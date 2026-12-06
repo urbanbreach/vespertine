@@ -3,8 +3,10 @@
 
 use super::tree::{PENDING_LINK, Run};
 #[cfg(feature = "math")]
-use crate::math::{MathStyle, MathText, Presentation, present_inline, slot_font};
-use std::ops::Range;
+use crate::math::{Formula, MathStyle, MathText, Presentation, present_inline, slot_font};
+#[cfg(feature = "math")]
+use std::sync::Arc;
+use std::{borrow::Cow, ops::Range};
 use vespertine::{
     FontStyle, FontWeight, Hsla, Pixels, SharedString, StrikethroughStyle, TextRun, UnderlineStyle,
     font, px,
@@ -73,6 +75,56 @@ impl Flat {
     }
 }
 
+fn displayed_runs(runs: &[Run], hide_task_marker: bool) -> impl Iterator<Item = &Run> {
+    runs.iter()
+        .filter(move |run| !(run.text.is_empty() || hide_task_marker && run.task.is_some()))
+}
+
+#[cfg(feature = "math")]
+fn typeset_formula(
+    source: &super::tree::Formula,
+    math: &MathStyle,
+) -> Option<(Arc<Formula>, String)> {
+    match present_inline(&source.tex, math) {
+        Presentation::Formula { formula, slot } => Some((formula, slot)),
+        _ => None,
+    }
+}
+
+/// Pass the exact text of one inline group to the visitor without building fonts, style runs
+/// or link geometry. Borrow the common case of an unstyled paragraph with one text run.
+pub(super) fn visit_inline_text(
+    runs: &[Run],
+    hide_task_marker: bool,
+    #[cfg(feature = "math")] math: &MathStyle,
+    visit: &mut impl FnMut(&str),
+) {
+    let mut texts = displayed_runs(runs, hide_task_marker).map(|run| {
+        #[cfg(feature = "math")]
+        if let Some((_, slot)) = run
+            .formula
+            .as_ref()
+            .and_then(|source| typeset_formula(source, math))
+        {
+            return Cow::Owned(slot);
+        }
+        Cow::Borrowed(run.text.as_str())
+    });
+    let Some(first) = texts.next() else {
+        return;
+    };
+    let Some(second) = texts.next() else {
+        visit(&first);
+        return;
+    };
+    let mut text = first.into_owned();
+    text.push_str(&second);
+    for next in texts {
+        text.push_str(&next);
+    }
+    visit(&text);
+}
+
 /// Flattens `runs`. Task markers are shown as ordinary text unless `hide_task_marker`. Formula
 /// runs are typeset (a reserved slot in the slot font) under `math`, else shown as inline code
 /// with their delimiters (CMP-012 R6).
@@ -93,13 +145,7 @@ pub fn flatten(
     let mut out: Vec<TextRun> = Vec::new();
     let mut links: Vec<Link> = Vec::new();
     let mut pills: Vec<Range<usize>> = Vec::new();
-    for run in runs {
-        if run.task.is_some() && hide_task_marker {
-            continue;
-        }
-        if run.text.is_empty() {
-            continue;
-        }
+    for run in displayed_runs(runs, hide_task_marker) {
         let start = text.len();
         // A formula that typesets reserves a slot of no-break spaces; one that does not (math
         // disabled, refused, too tall or too wide, or the `math` feature off) is its delimited
@@ -107,12 +153,10 @@ pub fn flatten(
         #[cfg(feature = "math")]
         let typeset = run.formula.as_ref().and_then(|source| {
             let paragraph = paragraph.as_mut()?;
-            match present_inline(&source.tex, math) {
-                Presentation::Formula { formula, slot } => paragraph
-                    .push_inline(&source.tex, &formula, math.scale())
-                    .then_some(slot),
-                _ => None,
-            }
+            let (formula, slot) = typeset_formula(source, math)?;
+            paragraph
+                .push_inline(&source.tex, &formula, math.scale())
+                .then_some(slot)
         });
         #[cfg(not(feature = "math"))]
         let typeset: Option<String> = None;

@@ -11,7 +11,7 @@ use vespertine_components::markdown_doc::{
 #[cfg(feature = "math")]
 use vespertine_components::math::MathStyle;
 use vespertine_richtext::highlight;
-use vespertine_richtext::search::{HighlightDeclaration, HighlightSpec};
+use vespertine_richtext::search::{GroupMatcher, HighlightDeclaration, HighlightSpec, Query};
 use vespertine_test_host::{TestHost, require_backend};
 use vespertine_theme::document::DocumentTheme;
 
@@ -48,6 +48,75 @@ fn close(a: [u8; 4], b: [u8; 3], tolerance: u8) -> bool {
     a.iter()
         .zip(b.iter())
         .all(|(x, y)| x.abs_diff(*y) <= tolerance)
+}
+
+#[test]
+fn offscreen_markdown_groups_match_mounted_unicode_highlights() {
+    require_backend!();
+    let source = "# İ[**Ğ**](https://hidden.example) résumé\n\n\
+        > 7. nested İ**Ğ**\n\
+        >    - [x] finish `İĞ`\n\n\
+        | Left | Right |\n\
+        | --- | --- |\n\
+        | İ**Ğ** | separate |\n\
+        | Tail |\n\n\
+        ---\n\n~~~rust\nlet İĞ = 1;\nnext\n~~~";
+    let options = MarkdownOptions {
+        task: Some(TaskOptions::default()),
+        ..MarkdownOptions::default()
+    };
+    let document = MarkdownDocument::from_source(source);
+    let mut groups = Vec::new();
+    document.visit_display_text(&options, |text| {
+        groups.push(GroupMatcher::new(text.to_owned()))
+    });
+    assert_eq!(
+        groups.iter().map(GroupMatcher::text).collect::<Vec<_>>(),
+        [
+            "İĞ résumé",
+            "nested İĞ",
+            "finish İĞ",
+            "Left",
+            "Right",
+            "İĞ",
+            "separate",
+            "Tail",
+            "let İĞ = 1;",
+            "next",
+        ],
+    );
+
+    let needle = "i\u{307}ğ";
+    let query = Query::new(needle, false, false);
+    let mut expected = Vec::new();
+    for group in &groups {
+        for bytes in group.find(&query) {
+            let text = group.text();
+            assert_eq!(&text[bytes.clone()], "İĞ");
+            let start = text[..bytes.start].encode_utf16().count();
+            let end = start + text[bytes].encode_utf16().count();
+            expected.push((text, start, end));
+        }
+    }
+    assert_eq!(expected.len(), 5);
+    let mut host = host(500., 600., move || {
+        highlight(
+            "find",
+            HighlightDeclaration::from_spec(HighlightSpec::new(needle).with_active_index(Some(3))),
+            doc(source, options.clone()),
+        )
+        .into_any_element()
+    });
+    host.paint_frame();
+    let painted = docs_support::service(&mut host).painted_highlights();
+    assert_eq!(
+        painted
+            .iter()
+            .map(|hit| (hit.text.as_str(), hit.start, hit.end))
+            .collect::<Vec<_>>(),
+        expected,
+    );
+    assert!(painted[3].active && painted.iter().filter(|hit| hit.active).count() == 1);
 }
 
 #[test]
@@ -539,7 +608,8 @@ fn host_for(query: &'static str, source: &'static str) -> TestHost {
 #[test]
 fn a2_disabled_formulas_show_their_source_and_display_math_falls_back_to_a_math_card() {
     require_backend!();
-    let mut host = md_host(400., 300., "inline $x^2$ here\n\n$$\na+b\n$$\n", || {
+    let source = "inline $x^2$ here\n\n$$\na+b\n$$\n";
+    let options = || {
         // Without the `math` feature formulas are always shown as source.
         #[cfg(feature = "math")]
         let options = MarkdownOptions {
@@ -549,7 +619,12 @@ fn a2_disabled_formulas_show_their_source_and_display_math_falls_back_to_a_math_
         #[cfg(not(feature = "math"))]
         let options = MarkdownOptions::default();
         options
-    });
+    };
+    let mut groups = Vec::new();
+    MarkdownDocument::from_source(source)
+        .visit_display_text(&options(), |text| groups.push(text.to_owned()));
+    assert_eq!(groups, ["inline $x^2$ here", "a+b"]);
+    let mut host = md_host(400., 300., source, options);
     host.paint_frame();
     let painted = host.painted_text();
     assert!(
@@ -634,6 +709,19 @@ fn a8_streaming_work_per_frame_is_proportional_to_the_tail_block() {
 fn a8_ending_the_stream_shows_the_unrepaired_source() {
     require_backend!();
     let document = MarkdownDocument::from_source("alpha\n\nbeta **open");
+    let groups = |streaming| {
+        let mut groups = Vec::new();
+        document.visit_display_text(
+            &MarkdownOptions {
+                streaming,
+                ..MarkdownOptions::default()
+            },
+            |text| groups.push(text.to_owned()),
+        );
+        groups
+    };
+    assert_eq!(groups(true), ["alpha", "beta open"]);
+    assert_eq!(groups(false), ["alpha", "beta **open"]);
     let streaming = Rc::new(std::cell::Cell::new(true));
     let flag = streaming.clone();
     let mut host = host(400., 200., move || {
@@ -863,12 +951,13 @@ fn a2_a_rendered_diagram_toggles_with_its_source() {
 #[test]
 fn r13_typeset_inline_formulas_reserve_slots_and_copy_as_delimited_source() {
     require_backend!();
-    let mut host = md_host(
-        500.,
-        120.,
-        "before $\\frac{a}{b}$ after",
-        MarkdownOptions::default,
-    );
+    let source = "before $\\frac{a}{b}$ after";
+    let mut groups = Vec::new();
+    MarkdownDocument::from_source(source).visit_display_text(&MarkdownOptions::default(), |text| {
+        groups.push(text.to_owned())
+    });
+    assert_eq!(groups.len(), 1);
+    let mut host = md_host(500., 120., source, MarkdownOptions::default);
     host.paint_frame();
     let painted = host.painted_text();
     assert!(
@@ -876,6 +965,10 @@ fn r13_typeset_inline_formulas_reserve_slots_and_copy_as_delimited_source() {
         "the placeholder characters are painted, never the source: {painted:?}"
     );
     assert!(painted.iter().any(|text| text.contains('\u{a0}')));
+    assert!(
+        painted.contains(&groups[0]),
+        "offscreen match text must use the painted slots"
+    );
     let copied = docs_support::drag(&mut host, (21., 31.), (470., 31.)).expect("a selection");
     assert_eq!(copied, "before $\\frac{a}{b}$ after");
 }
@@ -884,17 +977,22 @@ fn r13_typeset_inline_formulas_reserve_slots_and_copy_as_delimited_source() {
 #[test]
 fn r13_display_formulas_are_blocks_of_their_own_that_copy_with_double_dollars() {
     require_backend!();
-    let mut host = md_host(
-        640.,
-        160.,
-        "above\n\n$$x^2+y^2$$\n\nbelow",
-        MarkdownOptions::default,
-    );
+    let source = "above\n\n$$x^2+y^2$$\n\nbelow";
+    let mut groups = Vec::new();
+    MarkdownDocument::from_source(source).visit_display_text(&MarkdownOptions::default(), |text| {
+        groups.push(text.to_owned())
+    });
+    assert_eq!(groups.len(), 3);
+    let mut host = md_host(640., 160., source, MarkdownOptions::default);
     host.paint_frame();
     let painted = host.painted_text();
     assert!(
         painted.iter().all(|text| !text.contains('$')),
         "{painted:?}"
+    );
+    assert!(
+        painted.contains(&groups[1]),
+        "offscreen display math must use the painted slot"
     );
     // 20 + 22 (above) + 12 gap, then a line box of at least 22 and the formula centered in 600.
     // A drag across the slot (the formula is centered in the 600 px column) is one unit of the
