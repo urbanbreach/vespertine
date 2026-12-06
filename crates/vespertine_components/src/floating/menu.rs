@@ -103,6 +103,7 @@ impl Placement {
 pub struct AnchoredMenu {
     id: ElementId,
     trigger: TriggerBounds,
+    fallback_trigger: Option<TriggerBounds>,
     placement: Placement,
     priority: usize,
     margin: Pixels,
@@ -125,12 +126,29 @@ impl AnchoredMenu {
     pub fn new(id: impl Into<ElementId>, trigger: &TriggerBounds, placement: Placement) -> Self {
         menu(id, trigger, placement)
     }
+
+    /// Anchors the menu to the optional trigger when it has painted, otherwise to `fallback`.
+    ///
+    /// Pass `None` when the trigger is hidden, even if its tracker still holds old bounds.
+    /// The fallback should track a part of the window that stays visible when opening the menu
+    /// via a shortcut or command.
+    pub fn with_optional_trigger(
+        id: impl Into<ElementId>,
+        trigger: Option<&TriggerBounds>,
+        fallback: &TriggerBounds,
+        placement: Placement,
+    ) -> Self {
+        let mut menu = menu(id, trigger.unwrap_or(fallback), placement);
+        menu.fallback_trigger = trigger.map(|_| fallback.clone());
+        menu
+    }
 }
 
 fn menu(id: impl Into<ElementId>, trigger: &TriggerBounds, placement: Placement) -> AnchoredMenu {
     AnchoredMenu {
         id: id.into(),
         trigger: trigger.clone(),
+        fallback_trigger: None,
         placement,
         priority: TOP_PRIORITY,
         margin: WINDOW_MARGIN,
@@ -333,7 +351,14 @@ impl RenderOnce for AnchoredMenu {
         if self.motion.animating {
             window.request_animation_frame();
         }
-        let trigger = self.trigger.get();
+        let mut trigger_bounds = self.trigger;
+        let mut trigger = trigger_bounds.get();
+        if trigger.is_none()
+            && let Some(fallback) = self.fallback_trigger
+        {
+            trigger = fallback.get();
+            trigger_bounds = fallback;
+        }
         if trigger.is_none() && !matches!(self.placement, Placement::At(_)) {
             // The trigger has not painted yet: nothing to attach to. Try again next frame.
             window.request_animation_frame();
@@ -410,7 +435,7 @@ impl RenderOnce for AnchoredMenu {
         if let Some((limits, align)) = contained {
             let layer = ContainedLayer {
                 child: Some(card.into_any_element()),
-                trigger: self.trigger,
+                trigger: trigger_bounds,
                 limits,
                 align,
                 offset: motion.offset,

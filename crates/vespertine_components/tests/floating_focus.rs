@@ -1,15 +1,20 @@
 //! CMP-002 R9-R11: opening focus after attach, closing focus restoration and the focus-target
 //! contract, through the dismissal-layer API the dialog, select and palette components use.
+//! Also exercises a command-opened card with an optional trigger.
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::{Cell, OnceCell},
+    rc::Rc,
+};
 use vespertine::{
     AppContext as _, Context, FocusHandle, InteractiveElement, IntoElement, ParentElement, Render,
     Styled, Window, div, px,
 };
 use vespertine_components::floating::{
-    EscapeOutcome, FocusPick, FocusTarget, LayerHandle, LayerOptions, layers, open_layer,
+    AnchoredMenu, ContainedAlign, EscapeOutcome, FocusPick, FocusTarget, LayerHandle, LayerOptions,
+    Placement, TriggerBounds, layers, open_layer,
 };
-use vespertine_test_host::{HostOptions, TestHost, require_backend};
+use vespertine_test_host::{HostOptions, PaintLog, TestHost, require_backend};
 
 struct Focusables {
     prior: FocusHandle,
@@ -295,4 +300,82 @@ fn layers_register_in_order_and_leave_the_stack_on_close() {
         .unwrap();
     assert_eq!(stack, vec![first.id()]);
     rig.close(&first);
+}
+
+#[test]
+fn a_command_popup_uses_the_stable_anchor_when_its_optional_trigger_is_hidden() {
+    require_backend!();
+    let trigger = Rc::new(Cell::new(Some(false)));
+    let visibility = trigger.clone();
+    let open = Rc::new(Cell::new(false));
+    let primary = TriggerBounds::new();
+    let fallback = TriggerBounds::new();
+    let focus = OnceCell::new();
+    let mut host = TestHost::with_element(HostOptions::with_size(400., 300.), move |_, cx| {
+        let toggle = open.clone();
+        div()
+            .size_full()
+            .relative()
+            .when(visibility.get() == Some(true), |root| {
+                root.child(
+                    div()
+                        .absolute()
+                        .left(px(140.))
+                        .top(px(120.))
+                        .w(px(100.))
+                        .h(px(20.))
+                        .child(primary.probe()),
+                )
+            })
+            .child(
+                div()
+                    .id("status")
+                    .absolute()
+                    .left(px(10.))
+                    .top(px(250.))
+                    .w(px(370.))
+                    .h(px(20.))
+                    .track_focus(focus.get_or_init(|| cx.focus_handle()))
+                    .on_key_down(move |event, window, _| {
+                        if event.keystroke.key == "c" {
+                            toggle.set(!toggle.get());
+                            window.refresh();
+                        }
+                    })
+                    .child(fallback.probe()),
+            )
+            .when(open.get(), |root| {
+                root.child(
+                    AnchoredMenu::with_optional_trigger(
+                        "report",
+                        visibility.get().map(|_| &primary),
+                        &fallback,
+                        Placement::Above {
+                            align: ContainedAlign::End,
+                            gap: px(6.),
+                        },
+                    )
+                    .w(px(120.))
+                    .h(px(50.))
+                    .observe_bounds(Rc::new(|bounds, cx| PaintLog::record_bounds(cx, 1, bounds)))
+                    .child("Report"),
+                )
+            })
+            .into_any_element()
+    })
+    .expect("host");
+    host.click(25., 260., 0, "").unwrap();
+    for (visibility, expected) in [
+        (Some(false), (260., 194.)), // The primary tracker has not painted yet.
+        (Some(true), (120., 64.)),
+        (None, (260., 194.)), // A hidden trigger's stale bounds must not win.
+    ] {
+        trigger.set(visibility);
+        host.invalidate();
+        host.key_down("c", false, None).unwrap();
+        host.flush();
+        let card = host.element_bounds(1).expect("the command paints a report");
+        assert_eq!((card.x, card.y), expected);
+        host.key_down("c", false, None).unwrap();
+    }
 }
