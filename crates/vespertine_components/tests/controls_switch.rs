@@ -108,6 +108,22 @@ fn controls_a5_switch_exposes_role_switch_and_a_checked_state_that_follows_the_o
     );
 }
 
+#[test]
+fn preference_scope_is_visible_and_described_without_changing_the_live_value() {
+    require_backend!();
+    const SCOPE: &str = "project.toml · next session";
+    let mut host = host(320., 120., |_, _| {
+        Switch::new("tools")
+            .label("Read files")
+            .supporting_text(SCOPE)
+            .into_any_element()
+    });
+    let switch = node(&mut host, "switch", Some("Read files"));
+    assert_eq!(switch.text("description"), Some(SCOPE));
+    assert_eq!(switch.text("toggled"), Some("false"));
+    assert!(host.painted_text().iter().any(|line| line == SCOPE));
+}
+
 fn host_with_inert_owner(asked: Rc<Cell<Option<bool>>>) -> TestHost {
     host(300.0, 120.0, move |_, _| {
         let asked = asked.clone();

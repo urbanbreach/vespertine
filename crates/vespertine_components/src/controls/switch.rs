@@ -81,6 +81,7 @@ pub struct Switch {
     label: Option<SharedString>,
     accessible_label: Option<SharedString>,
     description: Option<SharedString>,
+    supporting_text: Option<SharedString>,
     disabled: bool,
     tab_index: isize,
     metrics: SwitchMetrics,
@@ -97,6 +98,7 @@ impl Switch {
             label: None,
             accessible_label: None,
             description: None,
+            supporting_text: None,
             disabled: false,
             tab_index: 0,
             metrics: SwitchMetrics::default(),
@@ -134,6 +136,14 @@ impl Switch {
     /// The accessible description.
     pub fn description(mut self, text: impl Into<SharedString>) -> Self {
         self.description = Some(text.into());
+        self
+    }
+
+    /// Shows a second line beside the track, for example which file stores a
+    /// preference and when it takes effect. Also used as the accessible
+    /// description unless [`Switch::description`] is supplied.
+    pub fn supporting_text(mut self, text: impl Into<SharedString>) -> Self {
+        self.supporting_text = Some(text.into());
         self
     }
 
@@ -210,6 +220,24 @@ impl RenderOnce for Switch {
                     .rounded_full()
                     .bg(tokens.accent_contrast),
             );
+        let description = self.description.or_else(|| self.supporting_text.clone());
+        let label = match self.supporting_text {
+            Some(detail) => Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .children(self.label)
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(tokens.text_muted)
+                            .child(detail),
+                    )
+                    .into_any_element(),
+            ),
+            None => self.label.map(IntoElement::into_any_element),
+        };
 
         let root = div()
             .id(self.id.clone())
@@ -236,11 +264,11 @@ impl RenderOnce for Switch {
             })
             .aria_disabled(disabled)
             .when_some(name, |root, name| root.aria_label(name))
-            .when_some(self.description, |root, description| {
+            .when_some(description, |root, description| {
                 root.aria_description(description)
             })
             .child(track)
-            .when_some(self.label, |root, label| root.child(label))
+            .children(label)
             .track_focus(&focus)
             .focus_visible(|style| style.border_color(tokens.focus_ring));
 
