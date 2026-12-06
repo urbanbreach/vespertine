@@ -5,7 +5,7 @@ use super::flatten::{Flat, TextCtx, flatten, single_line};
 use super::options::MarkdownOptions;
 use super::table::TableGeometry;
 use super::tree::{Align, Block, BlockKind, Formula, Item, Run, TaskMarker};
-use crate::code::{CardAction, CodeCard, CodeScrollState, CopyOptions, WrapToggle, widgets::Icon};
+use crate::code::{CodeCard, CodeScrollState, CopyOptions, WrapToggle, widgets::Icon};
 use crate::diagram::DiagramView;
 use crate::doc_theme::{alpha, hsla, ink_alpha};
 #[cfg(feature = "math")]
@@ -547,7 +547,7 @@ fn code_block(info: &str, code: &str, ctx: &Ctx, window: &mut Window, cx: &mut A
 
     let mut card = CodeCard::new(id, top, code)
         .language(language.clone())
-        .theme(theme.clone())
+        .theme(theme)
         .key_owner((ctx.row_key.clone(), top, elem));
     let ui = options.code.ui.get(&top);
     if let Some(ui) = ui
@@ -576,40 +576,7 @@ fn code_block(info: &str, code: &str, ctx: &Ctx, window: &mut Window, cx: &mut A
     if let Some(highlight) = &options.code.highlight {
         card = card.highlight(highlight(top, &language, code));
     }
-    card = card.scroll_indicator(true);
-
-    match view {
-        DiagramView::Source => card.into_any_element(),
-        DiagramView::Failed(reason) => card.notice(reason).into_any_element(),
-        DiagramView::Diagram {
-            body,
-            show_source,
-            toggle,
-        } => {
-            let label = if show_source {
-                "Show diagram"
-            } else {
-                "Show source"
-            };
-            let card = card.action(CardAction {
-                label: label.into(),
-                icon: Icon::Wrap,
-                active: show_source,
-                on_click: toggle,
-            });
-            if show_source {
-                card.into_any_element()
-            } else {
-                diagram_body(card, body, &theme)
-            }
-        }
-    }
-}
-
-/// A rendered diagram in the card chrome (header with its actions, no code body).
-fn diagram_body(card: CodeCard, body: AnyElement, theme: &DocumentTheme) -> AnyElement {
-    card.body_override(body)
-        .theme(theme.clone())
+    view.apply_to(card.scroll_indicator(true))
         .into_any_element()
 }
 

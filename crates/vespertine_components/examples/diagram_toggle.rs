@@ -7,19 +7,24 @@
 //! appearance can be changed while a render is pending: the result of the previous theme is
 //! dropped and the diagram is rendered again with the new palette, so the obsolete palette is
 //! never displayed.
+//! The row's source choice belongs to the example, separately from the rendered media cache.
 //!
 //! Without arguments the example runs interactively. With `DIAGRAM_TOGGLE_SCRIPT=1` it changes the
 //! appearance while the first render is pending, waits for the diagram, toggles the source view
-//! twice and exits 0 when every check holds (1 otherwise).
+//! twice by keyboard and exits 0 when every check holds (1 otherwise).
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use vespertine::{
-    App, AppContext as _, Bounds, Context, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowHandle, WindowOptions, div, px,
-    size,
+    App, AppContext as _, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
+    KeyBinding, KeyUpEvent, Keystroke, Outline, ParentElement, PlatformInput, Render, Role,
+    StatefulInteractiveElement, Styled, Window, WindowBounds, WindowHandle, WindowOptions, actions,
+    div, px, size,
 };
+use vespertine_components::code::CodeCard;
 use vespertine_components::diagram::{
     DiagramHandler, DiagramHost, DiagramRenderer, DiagramView, MermanRenderer, Palette, View,
 };
@@ -28,6 +33,8 @@ use vespertine_theme::document::DocumentTheme;
 
 const SOURCE: &str = "flowchart TD\n  Start[Open the document] --> Check{Diagram ready?}\n  Check -->|no| Source[Show the source]\n  Check -->|yes| Diagram[Show the diagram]\n  Source --> Check\n";
 const FRAME: &str = "row-1-mermaid-0";
+
+actions!(diagram_toggle, [FocusNext, FocusPrevious]);
 
 /// `merman` made slow, to keep a render pending long enough to change the appearance.
 struct Slow {
@@ -56,7 +63,8 @@ struct Example {
     dark: bool,
     shown: Vec<(bool, Shown, usize)>,
     renders: Arc<Mutex<Vec<bool>>>,
-    toggle: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    focus: FocusHandle,
+    scripted: bool,
 }
 
 impl Example {
@@ -72,88 +80,69 @@ impl Example {
 impl Render for Example {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
+        let padding = 24.0;
         let view = View {
-            width: 520.0,
+            width: (window.viewport_size().width.as_f32()
+                - 2.0 * (padding + theme.metrics.md_code_padding_y + 1.0))
+                .max(1.0),
             scale: window.scale_factor(),
         };
         self.host.begin_pass(&theme, view, window, cx);
-        let handler = self.handler.clone();
-        let result = handler(SOURCE, FRAME, &theme, window, cx);
-        let render_count = self.renders.lock().unwrap().len();
-        let code = || {
+        let result = (self.handler)(SOURCE, FRAME, &theme, window, cx);
+        if self.scripted {
+            let shown = match &result {
+                DiagramView::Source => Shown::Source,
+                DiagramView::Failed(_) => Shown::Failed,
+                DiagramView::Diagram { show_source, .. } => Shown::Diagram {
+                    show_source: *show_source,
+                },
+            };
+            let sample = (self.dark, shown, self.renders.lock().unwrap().len());
+            if self.shown.last() != Some(&sample) {
+                self.shown.push(sample);
+            }
+        }
+        let appearance = format!("Appearance: {}", if self.dark { "dark" } else { "light" });
+        let focus_color = theme.text;
+        let header = div().flex().child(
             div()
-                .font_family(theme.font_mono.clone())
-                .text_size(px(12.0))
-                .children(SOURCE.lines().map(|line| div().child(line.to_string())))
-        };
-        let chip = |id: &'static str, label: String| {
-            let padded = div().id(id).px_3().py_1();
-            padded
+                .id("appearance")
+                .role(Role::Button)
+                .aria_label(appearance.clone())
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |style| {
+                    style.outline(Outline::new(px(1.), focus_color, px(-1.)))
+                })
                 .cursor_pointer()
                 .rounded_md()
+                .px_3()
+                .py_1()
                 .bg(theme.border)
-                .child(label)
-        };
-        let mut header = div().flex().gap_2().child(div().child("mermaid")).child(
-            chip(
-                "appearance",
-                format!("Appearance: {}", if self.dark { "dark" } else { "light" }),
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.dark = !this.dark;
-                cx.notify();
-            })),
+                .child(appearance)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dark = !this.dark;
+                    cx.notify();
+                })),
         );
-        let body = match result {
-            DiagramView::Source => {
-                self.shown.push((self.dark, Shown::Source, render_count));
-                code().into_any_element()
-            }
-            DiagramView::Failed(reason) => {
-                self.shown.push((self.dark, Shown::Failed, render_count));
-                div()
-                    .child(format!("\u{26a0} {reason}"))
-                    .child(code())
-                    .into_any_element()
-            }
-            DiagramView::Diagram {
-                body,
-                show_source,
-                toggle,
-            } => {
-                self.shown
-                    .push((self.dark, Shown::Diagram { show_source }, render_count));
-                self.toggle = Some(toggle.clone());
-                header = header.child(
-                    chip(
-                        "toggle",
-                        if show_source {
-                            "Show diagram"
-                        } else {
-                            "Show source"
-                        }
-                        .to_string(),
-                    )
-                    .on_click(move |_, window, cx| toggle(window, cx)),
-                );
-                if show_source {
-                    code().into_any_element()
-                } else {
-                    body
-                }
-            }
-        };
+        let card = CodeCard::new(FRAME, 0, SOURCE)
+            .language("mermaid")
+            .theme(theme.clone());
         div()
+            .id("diagram-demo")
+            .track_focus(&self.focus)
+            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
             .size_full()
             .bg(theme.bg)
             .text_color(theme.text)
             .font_family(theme.font_sans.clone())
-            .p_6()
+            .p(px(padding))
             .flex()
             .flex_col()
             .gap_3()
             .child(header)
-            .child(body)
+            .child(result.apply_to(card))
     }
 }
 
@@ -228,15 +217,24 @@ fn run_script(cx: &mut App, window: WindowHandle<Example>) {
             "no diagram was shown before the light render finished, and none for the dark theme",
             first_diagram.is_some_and(|(dark, _, renders)| !dark && renders >= 2),
         );
+        let focus = window
+            .read_with(cx, |example, _| example.focus.clone())
+            .expect("script window focus");
+        // Dispatch can redraw the root, so don't borrow the Example entity during input.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.focus(&focus, cx);
+            let tab = Keystroke::parse("tab").expect("Tab keystroke");
+            window.dispatch_keystroke(tab.clone(), cx);
+            window.dispatch_keystroke(tab, cx);
+        })
+        .expect("dispatch Tab");
         for (name, expect_source) in [("source view", true), ("diagram view", false)] {
-            let toggle = window
-                .read_with(cx, |example, _| example.toggle.clone())
-                .ok()
-                .flatten();
-            if let Some(toggle) = toggle {
-                cx.update_window(window.into(), |_, window, cx| toggle(window, cx))
-                    .ok();
-            }
+            cx.update_window(window.into(), |_, window, cx| {
+                let keystroke = Keystroke::parse("space").expect("Space keystroke");
+                window.dispatch_keystroke(keystroke.clone(), cx);
+                window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            })
+            .expect("dispatch Space");
             let switched = wait_for(cx, window, 3, |e| {
                 e.shown.last().is_some_and(|(_, shown, _)| {
                     *shown
@@ -264,6 +262,10 @@ fn run_script(cx: &mut App, window: WindowHandle<Example>) {
 fn main() {
     let script = std::env::var_os("DIAGRAM_TOGGLE_SCRIPT").is_some_and(|value| value == "1");
     application().run(move |cx: &mut App| {
+        cx.bind_keys([
+            KeyBinding::new("tab", FocusNext, None),
+            KeyBinding::new("shift-tab", FocusPrevious, None),
+        ]);
         let bounds = Bounds::centered(None, size(px(640.0), px(480.0)), cx);
         let window = cx
             .open_window(
@@ -271,19 +273,35 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                |_, cx| {
+                |window, cx| {
                     let renders = Arc::new(Mutex::new(Vec::new()));
                     let host = DiagramHost::with_renderer(Arc::new(Slow {
                         inner: MermanRenderer,
                         renders: renders.clone(),
                     }));
+                    // This example has one logical row. A virtual transcript would keep this
+                    // state above its row views and prune the keys of deleted rows.
+                    let source_choices = Rc::new(RefCell::new(HashSet::<String>::new()));
+                    let choices = source_choices.clone();
+                    let handler = host.handler_with_presentation(
+                        move |frame, _| choices.borrow().contains(frame),
+                        move |frame, _, _| {
+                            let mut choices = source_choices.borrow_mut();
+                            if !choices.remove(frame) {
+                                choices.insert(frame.to_owned());
+                            }
+                        },
+                    );
+                    let focus = cx.focus_handle();
+                    window.focus(&focus, cx);
                     cx.new(|_| Example {
-                        handler: host.handler(),
+                        handler,
                         host,
                         dark: true,
                         shown: Vec::new(),
                         renders,
-                        toggle: None,
+                        focus,
+                        scripted: script,
                     })
                 },
             )

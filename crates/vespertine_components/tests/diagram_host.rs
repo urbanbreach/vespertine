@@ -1,13 +1,19 @@
 //! CMP-013 host flow: the handler, the background render, the stale-theme discard and the
 //! per-frame source toggle, driven through real frames of the offscreen test host.
 
-use std::cell::RefCell;
+mod controls_support;
+
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use vespertine::{AppContext as _, Context, IntoElement, ParentElement, Render, Window, div};
-use vespertine_components::diagram::{
-    DiagramHandler, DiagramHost, DiagramRenderer, DiagramView, Palette, View,
+use vespertine::{
+    AppContext as _, Context, IntoElement, ListAlignment, ListOffset, ListState, ParentElement,
+    Render, Styled, Window, div, list, px, size,
 };
+use vespertine_components::diagram::{
+    DiagramHandler, DiagramHost, DiagramRenderer, DiagramView, Palette, View, row_key,
+};
+use vespertine_components::markdown_doc::{Markdown, MarkdownOptions, MediaOptions};
 use vespertine_test_host::{HostOptions, TestHost};
 use vespertine_theme::document::DocumentTheme;
 
@@ -45,7 +51,6 @@ struct Scene {
     /// Renders completed when each diagram frame was shown.
     renders_at_diagram: Vec<usize>,
     renders: Arc<Mutex<Vec<Palette>>>,
-    invoke_toggle: bool,
     updates: Rc<RefCell<Vec<Vec<String>>>>,
 }
 
@@ -66,16 +71,11 @@ impl Render for Doc {
             DiagramView::Source => scene.shown.push(Shown::Source),
             DiagramView::Failed(reason) => scene.shown.push(Shown::Failed(reason.to_string())),
             DiagramView::Diagram {
-                body,
-                show_source,
-                toggle,
+                body, show_source, ..
             } => {
                 scene.shown.push(Shown::Diagram { show_source });
                 let renders = scene.renders.lock().unwrap().len();
                 scene.renders_at_diagram.push(renders);
-                if std::mem::take(&mut scene.invoke_toggle) {
-                    toggle(window, cx);
-                }
                 return div().child(body).into_any_element();
             }
         }
@@ -103,7 +103,6 @@ fn setup(
         shown: Vec::new(),
         renders_at_diagram: Vec::new(),
         renders,
-        invoke_toggle: false,
         updates,
     }));
     let shared = scene.clone();
@@ -210,35 +209,166 @@ fn a_failed_render_shows_the_failed_view_with_its_reason() {
 }
 
 #[test]
-fn the_toggle_switches_between_diagram_and_source_for_its_frame() {
-    let renders: Arc<Mutex<Vec<Palette>>> = Arc::default();
-    let Some((mut host, scene)) = setup(Arc::new(Recording(renders.clone())), renders, None) else {
+fn keyboard_source_choice_survives_width_change_and_virtual_remount() {
+    if !vespertine_test_host::is_available() {
         return;
-    };
-    host.flush();
-    {
-        let scene = scene.borrow();
-        assert_eq!(
-            scene.shown.last(),
-            Some(&Shown::Diagram { show_source: false })
-        );
-        scene
-            .host
-            .with_cache(|cache| assert!(!cache.source_visible(FRAME)));
     }
-    // The toggle callback is what a header action calls.
-    scene.borrow_mut().invoke_toggle = true;
-    host.paint_frame();
-    host.paint_frame();
-    assert_eq!(
-        scene.borrow().shown.last(),
-        Some(&Shown::Diagram { show_source: true })
+
+    const ROWS: [&str; 2] = ["first", "second"];
+    const MARKDOWN: &str = "```mermaid\nflowchart TD\n  A --> B\n```\n";
+    let rows = ListState::new(ROWS.len(), ListAlignment::Top, px(0.));
+    rows.set_estimated_item_height(Some(px(80.)));
+    rows.set_logical_item_count(Some(ROWS.len() as f64));
+    let diagrams = DiagramHost::with_renderer(Arc::new(Recording(Arc::default())));
+    let presentation = Rc::new([Cell::new(false), Cell::new(false)]);
+    let state = presentation.clone();
+    let updates = Rc::new(RefCell::new(Vec::new()));
+    diagrams.on_update({
+        let rows = rows.clone();
+        let updates = updates.clone();
+        move |keys, _| {
+            updates.borrow_mut().extend_from_slice(keys);
+            let start = rows.window_start();
+            for key in keys {
+                let ix = ROWS.iter().position(|&row| row == key.as_str()).unwrap();
+                if (start..start + rows.mounted_item_count()).contains(&ix) {
+                    rows.remeasure_items(ix - start..ix - start + 1);
+                }
+            }
+        }
+    });
+    let choice = |frame: &str| ROWS.iter().position(|&row| row == row_key(frame)).unwrap();
+    let handler = diagrams.handler_with_presentation(move |frame, _| state[choice(frame)].get(), {
+        let presentation = presentation.clone();
+        move |frame, _, _| {
+            let choice = &presentation[choice(frame)];
+            choice.set(!choice.get());
+        }
+    });
+    let mut host = controls_support::host(340., 224., {
+        let rows = rows.clone();
+        move |window, cx| {
+            let theme = DocumentTheme::dark();
+            diagrams.begin_pass(
+                &theme,
+                View {
+                    width: window.viewport_size().width.as_f32(),
+                    scale: window.scale_factor(),
+                },
+                window,
+                cx,
+            );
+            let handler = handler.clone();
+            list(rows.clone(), move |ix, _, _| {
+                let row = ROWS[ix];
+                let options = MarkdownOptions {
+                    row_key: Some(row.into()),
+                    media: MediaOptions {
+                        diagram: Some(handler.clone()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                Markdown::new(row, MARKDOWN)
+                    .options(options)
+                    .into_any_element()
+            })
+            .size_full()
+            .into_any_element()
+        }
+    });
+    host.flush();
+
+    // Both rows use the same rendered media, but each has its own action and choice.
+    host.simulate_keystrokes("tab", None).unwrap();
+    let (first, buttons) = diagram_buttons(&mut host);
+    assert_eq!(buttons.len(), 2);
+    let second = buttons.iter().find(|(id, _)| *id != first).unwrap().0;
+    assert!(buttons.iter().all(|(_, label)| label == "Show source"));
+    updates.borrow_mut().clear();
+    host.key_down("space", false, None).unwrap();
+    host.key_up("space", None).unwrap();
+    host.flush();
+    let (focused, buttons) = diagram_buttons(&mut host);
+    assert_eq!(focused, first, "changing presentation keeps focus");
+    assert!(buttons.contains(&(first, "Show diagram".into())));
+    assert!(buttons.contains(&(second, "Show source".into())));
+    assert!(presentation[0].get() && !presentation[1].get());
+    assert_eq!(&*updates.borrow(), &["first"]);
+    assert!(
+        host.painted_text()
+            .iter()
+            .any(|text| text.contains("A --> B"))
     );
-    // Row retention prunes the toggle with its row.
-    scene.borrow().host.retain_rows(|row| row != "row-1");
-    host.paint_frame();
-    assert_eq!(
-        scene.borrow().shown.last(),
-        Some(&Shown::Diagram { show_source: false })
+
+    let window = host.window();
+    host.app()
+        .simulate_window_resize(window, size(px(240.), px(224.)))
+        .unwrap();
+    host.flush();
+    assert_eq!(host.viewport().width, 240.);
+    let (focused, buttons) = diagram_buttons(&mut host);
+    assert_eq!(focused, first, "resizing keeps the same focused control");
+    assert!(buttons.contains(&(first, "Show diagram".into())));
+    assert!(
+        host.painted_text()
+            .iter()
+            .any(|text| text.contains("A --> B"))
     );
+
+    host.simulate_keystrokes("tab", None).unwrap();
+    assert_eq!(diagram_buttons(&mut host).0, second);
+    let mount = |host: &mut TestHost, start| {
+        rows.slide_window(start, ROWS.len() - start);
+        rows.scroll_to(ListOffset {
+            item_ix: start,
+            offset_in_item: px(0.),
+        });
+        host.invalidate();
+        host.flush();
+    };
+    mount(&mut host, 1);
+    assert_eq!(
+        diagram_buttons(&mut host).1,
+        [(second, "Show source".into())]
+    );
+    mount(&mut host, 0);
+    host.simulate_keystrokes("tab", None).unwrap();
+    let (focused, buttons) = diagram_buttons(&mut host);
+    assert_eq!(focused, first, "the remounted row is back in tab order");
+    assert!(buttons.contains(&(first, "Show diagram".into())));
+    assert!(
+        host.painted_text()
+            .iter()
+            .any(|text| text.contains("A --> B"))
+    );
+    host.key_down("enter", false, None).unwrap();
+    host.key_up("enter", None).unwrap();
+    host.flush();
+    assert!(
+        diagram_buttons(&mut host)
+            .1
+            .contains(&(first, "Show source".into()))
+    );
+    assert!(
+        !host
+            .painted_text()
+            .iter()
+            .any(|text| text.contains("A --> B"))
+    );
+}
+
+fn diagram_buttons(host: &mut TestHost) -> (u64, Vec<(u64, String)>) {
+    let tree = host.accessibility_tree().unwrap().expect("accessibility");
+    let buttons = tree["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|entry| {
+            let label = entry[1]["properties"]["label"].as_str()?;
+            (entry[1]["role"] == "button" && matches!(label, "Show source" | "Show diagram"))
+                .then(|| (entry[0].as_u64().unwrap(), label.to_owned()))
+        })
+        .collect();
+    (tree["focus"].as_u64().unwrap(), buttons)
 }

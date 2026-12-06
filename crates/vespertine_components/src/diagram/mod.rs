@@ -4,8 +4,8 @@
 //! [`DiagramHandler`] with a stable frame identifier (`<row key>-mermaid-<block index>`) and the
 //! active theme. The handler answers with a [`DiagramView`]: the ordinary source fence (nothing
 //! available yet), the source fence flagged with a failure reason, or a rendered diagram with a
-//! show-source flag and a toggle callback. The document renders the source fence itself (CMP-014);
-//! this module only decides *what* to show.
+//! show-source flag and a toggle callback. [`DiagramView::apply_to`] presents either view in a
+//! single fenced-block card (CMP-014) with a stable keyboard-accessible source button.
 //!
 //! * [`adapter`] renders Mermaid to SVG with `merman`: input limits, a palette derived from the
 //!   theme, panic containment and the post-processing of the SVG.
@@ -40,6 +40,7 @@ pub mod media;
 #[cfg(feature = "diagram")]
 mod postprocess;
 
+use crate::code::{CardAction, CodeCard, widgets::Icon};
 use std::rc::Rc;
 use vespertine::{AnyElement, App, SharedString, Window};
 use vespertine_theme::document::DocumentTheme;
@@ -75,6 +76,42 @@ pub enum DiagramView {
         /// Switches between the diagram and its source.
         toggle: Rc<dyn Fn(&mut Window, &mut App)>,
     },
+}
+
+impl DiagramView {
+    /// Applies this presentation to a source card, preserving the card and toggle identity
+    /// as the body switches between diagram and source. Give the card a stable row-derived ID.
+    pub fn apply_to(self, card: CodeCard) -> CodeCard {
+        match self {
+            Self::Source => card,
+            Self::Failed(reason) => card.notice(reason),
+            Self::Diagram {
+                body,
+                show_source,
+                toggle,
+            } => {
+                let label = if show_source {
+                    "Show diagram"
+                } else {
+                    "Show source"
+                };
+                let card = card.named_action(
+                    "diagram-source",
+                    CardAction {
+                        label: label.into(),
+                        icon: Icon::Wrap,
+                        active: show_source,
+                        on_click: toggle,
+                    },
+                );
+                if show_source {
+                    card
+                } else {
+                    card.body_override(body)
+                }
+            }
+        }
+    }
 }
 
 /// The owner's optional diagram handler: source text, frame identifier

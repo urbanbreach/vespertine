@@ -6,7 +6,7 @@
 //! executor.
 
 use super::adapter::{DiagramRenderer, MermanRenderer, Palette, render_with};
-use super::cache::{DiagramCache, Lookup, Update};
+use super::cache::{DiagramCache, Lookup, Update, row_key};
 use super::media::{DiagramMedia, View};
 use super::{DiagramHandler, DiagramView};
 use std::cell::RefCell;
@@ -56,8 +56,8 @@ impl DiagramHost {
         }
     }
 
-    /// Called with the row keys to remeasure whenever a render finished or the view changed;
-    /// the windows are refreshed afterwards. Without a callback only the refresh happens.
+    /// Called with the row keys to remeasure when a render finishes, the view changes or a
+    /// presentation is toggled. The windows are refreshed afterwards.
     pub fn on_update(&self, callback: impl Fn(&[String], &mut App) + 'static) {
         self.state.borrow_mut().on_update = Some(Rc::new(callback));
     }
@@ -82,7 +82,7 @@ impl DiagramHost {
         }
     }
 
-    /// Prunes the source toggles of rows that no longer exist.
+    /// Prunes the built-in source choices for deleted rows. Offscreen rows are still live.
     pub fn retain_rows(&self, is_live: impl Fn(&str) -> bool) {
         self.state.borrow_mut().cache.retain_rows(is_live);
     }
@@ -92,54 +92,64 @@ impl DiagramHost {
         f(&mut self.state.borrow_mut().cache)
     }
 
-    /// The diagram handler to put into the document options.
+    /// The diagram handler with source choices kept in this host. Keep the host above virtual
+    /// rows and call [`Self::retain_rows`] with all live rows when the dataset changes.
     pub fn handler(&self) -> DiagramHandler {
-        let host = self.clone();
-        Rc::new(
-            move |source: &str,
-                  frame_id: &str,
-                  theme: &DocumentTheme,
-                  window: &mut Window,
-                  cx: &mut App| { host.view_for(source, frame_id, theme, window, cx) },
+        let reader = self.clone();
+        let writer = self.clone();
+        self.handler_with_presentation(
+            move |frame, _| reader.state.borrow().cache.source_visible(frame),
+            move |frame, _, _| {
+                writer.state.borrow_mut().cache.toggle_source(frame);
+            },
         )
     }
 
-    fn view_for(
+    /// The diagram handler using application-owned source choices. Both callbacks receive the
+    /// same stable frame identifier (row key and fence position), regardless of layout or
+    /// whether the row has been remounted. Keep the choice on the logical row's owner and
+    /// discard it when the row is deleted, not when it scrolls offscreen.
+    ///
+    /// `source_visible` reads the current choice for a ready diagram; `toggle_source` inverts
+    /// it. The host does not store a copy and calls [`Self::on_update`] for the affected row.
+    pub fn handler_with_presentation(
         &self,
-        source: &str,
-        frame_id: &str,
-        theme: &DocumentTheme,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> DiagramView {
-        if self.state.borrow().palette.is_none() {
-            self.begin_pass(theme, View::default(), window, cx);
-        }
-        let lookup = self.state.borrow_mut().cache.request(source, frame_id);
-        self.pump(cx);
-        match lookup {
-            Lookup::Pending => DiagramView::Source,
-            Lookup::Failed(reason) => DiagramView::Failed(reason.into()),
-            Lookup::Ready(media) => {
-                let (width, height) = media.display_size();
-                let body = div()
-                    .w(px(width))
-                    .h(px(height))
-                    .child(img(media.image().clone()).w(px(width)).h(px(height)))
-                    .into_any_element();
-                let show_source = self.state.borrow().cache.source_visible(frame_id);
-                let host = self.clone();
-                let frame_id = frame_id.to_string();
-                DiagramView::Diagram {
-                    body,
-                    show_source,
-                    toggle: Rc::new(move |_window, cx| {
-                        host.state.borrow_mut().cache.toggle_source(&frame_id);
-                        cx.refresh_windows();
-                    }),
+        source_visible: impl Fn(&str, &App) -> bool + 'static,
+        toggle_source: impl Fn(&str, &mut Window, &mut App) + 'static,
+    ) -> DiagramHandler {
+        let host = self.clone();
+        let toggle_source = Rc::new(toggle_source);
+        Rc::new(move |source, frame_id, theme, window, cx| {
+            if host.state.borrow().palette.is_none() {
+                host.begin_pass(theme, View::default(), window, cx);
+            }
+            let lookup = host.state.borrow_mut().cache.request(source, frame_id);
+            host.pump(cx);
+            match lookup {
+                Lookup::Pending => DiagramView::Source,
+                Lookup::Failed(reason) => DiagramView::Failed(reason.into()),
+                Lookup::Ready(media) => {
+                    let (width, height) = media.display_size();
+                    let body = div()
+                        .w(px(width))
+                        .h(px(height))
+                        .child(img(media.image().clone()).w(px(width)).h(px(height)))
+                        .into_any_element();
+                    let show_source = source_visible(frame_id, cx);
+                    let host = host.clone();
+                    let frame_id = frame_id.to_string();
+                    let toggle_source = toggle_source.clone();
+                    DiagramView::Diagram {
+                        body,
+                        show_source,
+                        toggle: Rc::new(move |window, cx| {
+                            toggle_source(&frame_id, window, cx);
+                            host.notify(&[row_key(&frame_id).to_owned()], cx);
+                        }),
+                    }
                 }
             }
-        }
+        })
     }
 
     fn notify(&self, rows: &[String], cx: &mut App) {

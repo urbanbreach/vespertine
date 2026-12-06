@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 use vespertine::{
-    AnyElement, App, ClickEvent, CursorStyle, ElementId, InteractiveElement, IntoElement,
+    AnyElement, App, ClickEvent, CursorStyle, ElementId, InteractiveElement, IntoElement, Outline,
     ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled, Window, div,
     px,
 };
@@ -62,7 +62,7 @@ pub struct CodeCard {
     theme: DocumentTheme,
     copy: Option<CopyOptions>,
     wrap: Option<WrapToggle>,
-    actions: Vec<CardAction>,
+    actions: Vec<(SharedString, CardAction)>,
     notice: Option<SharedString>,
     scroll: Option<CodeScrollState>,
     indicator: bool,
@@ -137,8 +137,13 @@ impl CodeCard {
     }
 
     /// Adds an owner action.
-    pub fn action(mut self, action: CardAction) -> Self {
-        self.actions.push(action);
+    pub fn action(self, action: CardAction) -> Self {
+        let id = format!("action-{}", self.actions.len());
+        self.named_action(id, action)
+    }
+
+    pub(crate) fn named_action(mut self, id: impl Into<SharedString>, action: CardAction) -> Self {
+        self.actions.push((id.into(), action));
         self
     }
 
@@ -196,6 +201,7 @@ impl CodeCard {
         } else {
             hover
         };
+        let focus = hsla(self.theme.text);
         div()
             .id(id)
             .flex()
@@ -209,6 +215,9 @@ impl CodeCard {
             .cursor(CursorStyle::PointingHand)
             .role(Role::Button)
             .aria_label(label.clone())
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |style| style.outline(Outline::new(px(1.), focus, px(-1.))))
             .tooltip(tooltip(label, &self.theme))
             .on_click(move |_: &ClickEvent, window, cx| {
                 cx.stop_propagation();
@@ -249,9 +258,9 @@ impl RenderOnce for CodeCard {
                     .into_any_element(),
             );
         }
-        for (index, action) in self.actions.iter().enumerate() {
+        for (id, action) in &self.actions {
             actions.push(self.action_button(
-                (self.id.clone(), format!("action-{index}")),
+                (self.id.clone(), id.clone()),
                 action.label.clone(),
                 action.icon,
                 action.active,
