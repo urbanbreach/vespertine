@@ -81,6 +81,8 @@ mod a11y_virtual_list_tests;
 #[cfg(test)]
 mod deferred_retained_tests;
 #[cfg(test)]
+mod frame_budget_tests;
+#[cfg(test)]
 mod hover_retained_tests;
 pub(crate) mod read_tracker;
 use read_tracker::ViewKey;
@@ -172,6 +174,8 @@ struct WindowInvalidatorInner {
     #[cfg(feature = "profiler")]
     pub frame_dirty: FrameDirtyAccumulator,
     pub frame_requester: Option<Rc<dyn Fn()>>,
+    /// One wake owns redraw demand while the window waits out its frame budget.
+    frame_budget_retry: Option<Task<()>>,
 }
 
 /// Per-frame invalidation bookkeeping, drained at draw time and emitted to the
@@ -207,6 +211,7 @@ impl WindowInvalidator {
                 #[cfg(feature = "profiler")]
                 window_id,
                 frame_requester: None,
+                frame_budget_retry: None,
                 update_count: 0,
                 dirty_views: FxHashSet::default(),
                 draw_phase: DrawPhase::None,
@@ -227,7 +232,7 @@ impl WindowInvalidator {
             #[cfg(feature = "profiler")]
             let became_dirty = !inner.dirty;
             inner.dirty = true;
-            let requester = inner.frame_requester.clone();
+            let requester = inner.available_frame_requester();
             #[cfg(feature = "profiler")]
             let window_id = inner.window_id;
             drop(inner);
@@ -261,7 +266,7 @@ impl WindowInvalidator {
         }
         #[cfg(feature = "profiler")]
         let dirty_at = dirty.then(|| Self::record_frame_dirty(&mut inner));
-        let requester = dirty.then(|| inner.frame_requester.clone()).flatten();
+        let requester = dirty.then(|| inner.available_frame_requester()).flatten();
         #[cfg(feature = "profiler")]
         let window_id = inner.window_id;
         drop(inner);
@@ -291,10 +296,32 @@ impl WindowInvalidator {
     /// if the platform parked it while the window was idle. No-op on
     /// platforms without a frame requester.
     pub fn request_frame(&self) {
-        let requester = self.inner.borrow().frame_requester.clone();
+        let requester = self.inner.borrow().available_frame_requester();
         if let Some(requester) = requester {
             requester();
         }
+    }
+
+    fn cancel_frame_budget_retry(&self) -> bool {
+        self.inner.borrow_mut().frame_budget_retry.take().is_some()
+    }
+
+    fn retry_after_frame_budget(&self, delay: Duration, cx: &App) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.frame_budget_retry.is_some() || inner.frame_requester.is_none() {
+            return;
+        }
+
+        let timer = cx.background_executor().timer(delay);
+        let invalidator = Rc::downgrade(&self.inner);
+        inner.frame_budget_retry = Some(cx.foreground_executor().spawn(async move {
+            timer.await;
+            if let Some(inner) = invalidator.upgrade() {
+                let invalidator = Self { inner };
+                invalidator.cancel_frame_budget_retry();
+                invalidator.request_frame();
+            }
+        }));
     }
 
     pub fn set_phase(&self, phase: DrawPhase) {
@@ -354,6 +381,16 @@ impl WindowInvalidator {
             ),
             "this method can only be called during request_layout, prepaint, or paint"
         );
+    }
+}
+
+impl WindowInvalidatorInner {
+    fn available_frame_requester(&self) -> Option<Rc<dyn Fn()>> {
+        if self.frame_budget_retry.is_none() {
+            self.frame_requester.clone()
+        } else {
+            None
+        }
     }
 }
 
@@ -1610,6 +1647,9 @@ pub struct Window {
     pub(crate) composition: Option<WindowComposition>,
     /// The drawable size (device pixels) of the most recently completed draw.
     last_drawn_drawable_size: Option<Size<DevicePixels>>,
+    min_frame_interval: Option<Duration>,
+    last_budgeted_frame: Option<Instant>,
+    frame_budget_resize_pending: bool,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     pub(crate) input_rate_tracker: Rc<RefCell<InputRateTracker>>,
@@ -2116,7 +2156,7 @@ impl Window {
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
-            move |request_frame_options| {
+            move |mut request_frame_options| {
                 #[cfg(feature = "profiler")]
                 let (_foreground_turn, window_id) = {
                     let foreground_turn = profiler::journal::foreground_turn();
@@ -2151,27 +2191,42 @@ impl Window {
                     profiler::journal::record_reentrant_frame_skipped(window_id, Instant::now());
                     return;
                 }
-                // Take the deferred flag first: `||` short-circuits, and leaving
-                // the flag set when this request already forces a render would
-                // force a second, redundant render on the next frame.
-                let force_render =
-                    mem::take(&mut deferred_force_render) || request_frame_options.force_render;
+                // Consume a deferred force flag even if this request already forces a render.
+                request_frame_options.force_render |= mem::take(&mut deferred_force_render);
+                let force_render = request_frame_options.force_render;
 
-                let thermal_state = handle
-                    .update(&mut cx, |_, _, cx| cx.thermal_state())
-                    .log_err();
+                let Some((thermal_state, capped, resize_pending)) = handle
+                    .update(&mut cx, |_, window, cx| {
+                        let capped = window.min_frame_interval.is_some();
+                        if capped && window.defer_frame_for_budget(request_frame_options, cx) {
+                            return None;
+                        }
+                        Some((
+                            cx.thermal_state(),
+                            capped,
+                            window.frame_budget_resize_pending,
+                        ))
+                    })
+                    .log_err()
+                    .flatten()
+                else {
+                    return;
+                };
 
                 // Throttle frame rate based on conditions:
                 // - Thermal pressure (Serious/Critical): cap to ~60fps
                 // - Inactive window (not focused): cap to ~30fps to save energy
                 let min_frame_interval = if request_frame_options.require_presentation
-                    || (!request_frame_options.force_render
-                        && next_frame_callbacks.borrow().is_empty())
+                    || (capped && (force_render || resize_pending))
+                    || (!force_render && next_frame_callbacks.borrow().is_empty())
                 {
                     None
-                } else if !active.get() && !input_rate_tracker.borrow_mut().is_high_rate() {
+                } else if !active.get() && !input_rate_tracker.borrow().is_high_rate() {
                     inactive_frame_interval.map(|interval| (interval, FrameRateLimit::Inactive))
-                } else if let Some(ThermalState::Critical | ThermalState::Serious) = thermal_state {
+                } else if matches!(
+                    thermal_state,
+                    ThermalState::Critical | ThermalState::Serious
+                ) {
                     Some((Duration::from_micros(16667), FrameRateLimit::Thermal))
                 } else {
                     None
@@ -2208,7 +2263,8 @@ impl Window {
                 last_frame_time.set(Some(now));
 
                 let pending_next_frame_callbacks = next_frame_callbacks.take();
-                if !pending_next_frame_callbacks.is_empty() {
+                let ran_frame_callbacks = !pending_next_frame_callbacks.is_empty();
+                if ran_frame_callbacks {
                     handle
                         .update(&mut cx, |_, window, cx| {
                             for callback in pending_next_frame_callbacks {
@@ -2221,9 +2277,10 @@ impl Window {
                 // Keep presenting if input was recently arriving at a high rate (>= 60fps).
                 // Once high-rate input is detected, we sustain presentation for 1 second
                 // to prevent display underclocking during active input.
+                // Skip these extra cached presentations when an application prefers a cap.
                 let needs_present = request_frame_options.require_presentation
                     || needs_present.get()
-                    || input_rate_tracker.borrow_mut().is_high_rate();
+                    || (!capped && input_rate_tracker.borrow().is_high_rate());
 
                 handle
                     .update(&mut cx, |_, window, _| window.sync_chrome_state())
@@ -2233,18 +2290,7 @@ impl Window {
                     measure("frame duration", || {
                         handle
                             .update(&mut cx, |_, window, cx| {
-                                #[cfg(feature = "profiler")]
-                                window
-                                    .window_profiler
-                                    .record_frame_signal(request_frame_options.signal_at);
-                                if force_render {
-                                    // Bypass cached view reuse so we don't replay stale
-                                    // atlas tile references after a GPU device recovery.
-                                    window.refresh();
-                                }
-                                let arena_clear_needed = window.draw(cx);
-                                window.present(cx);
-                                arena_clear_needed.clear(cx);
+                                window.draw_platform_frame(request_frame_options, cx);
                             })
                             .log_err();
                     })
@@ -2255,7 +2301,12 @@ impl Window {
                 }
 
                 handle
-                    .update(&mut cx, |_, window, _| {
+                    .update(&mut cx, |_, window, cx| {
+                        if window.min_frame_interval.is_some()
+                            && (should_draw || needs_present || ran_frame_callbacks)
+                        {
+                            window.last_budgeted_frame = Some(cx.background_executor().now());
+                        }
                         if window.invalidator.is_dirty()
                             || !window.next_frame_callbacks.borrow().is_empty()
                         {
@@ -2525,6 +2576,9 @@ impl Window {
             running_present_callbacks: false,
             composition: None,
             last_drawn_drawable_size: None,
+            min_frame_interval: None,
+            last_budgeted_frame: None,
+            frame_budget_resize_pending: false,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
@@ -2741,6 +2795,25 @@ impl Window {
         }
     }
 
+    /// Sets the minimum time between this window's ordinary scheduled frames.
+    ///
+    /// Both active and inactive windows honor this limit; the existing inactive and thermal
+    /// limits still apply. The default, `None`, adds no limit; a zero duration is equivalent to
+    /// `None`. Resize, renderer recovery, and OS-required presentation can occur sooner.
+    /// Explicit draws and [`Self::present_cached_frame`] are not scheduled frames.
+    pub fn set_min_frame_interval(&mut self, interval: Option<Duration>) {
+        let interval = interval.filter(|interval| !interval.is_zero());
+        if self.min_frame_interval != interval {
+            self.min_frame_interval = interval;
+            if interval.is_none() {
+                self.last_budgeted_frame = None;
+            }
+            if self.invalidator.cancel_frame_budget_retry() {
+                self.request_frame();
+            }
+        }
+    }
+
     /// Whether the next frame request has work to do: the window has been invalidated since its
     /// last draw, or callbacks scheduled with [`Window::on_next_frame`] are waiting for a frame
     /// (a platform keeps requesting frames while either holds).
@@ -2750,6 +2823,7 @@ impl Window {
 
     /// Close this window.
     pub fn remove_window(&mut self) {
+        self.invalidator.cancel_frame_budget_retry();
         self.removed = true;
     }
 
@@ -3182,6 +3256,7 @@ impl Window {
     /// idempotent; never runs application code. Every site that creates frame
     /// demand (invalidation, notification, input, next-frame callbacks,
     /// platform events) calls this.
+    /// While a frame budget retry is pending, that retry owns the wake instead.
     pub(crate) fn request_frame(&self) {
         self.invalidator.request_frame();
     }
@@ -3193,7 +3268,58 @@ impl Window {
         !self.invalidator.is_dirty()
             && !self.needs_present.get()
             && self.next_frame_callbacks.borrow().is_empty()
-            && !(self.active.get() && self.input_rate_tracker.borrow().is_high_rate())
+            && !(self.min_frame_interval.is_none()
+                && self.active.get()
+                && self.input_rate_tracker.borrow().is_high_rate())
+    }
+
+    fn defer_frame_for_budget(
+        &mut self,
+        options: crate::RequestFrameOptions,
+        cx: &mut App,
+    ) -> bool {
+        let delay = self
+            .min_frame_interval
+            .zip(self.last_budgeted_frame)
+            .map_or(Duration::ZERO, |(interval, last)| {
+                let now = cx.background_executor().now();
+                interval.saturating_sub(now.duration_since(last))
+            });
+        if delay.is_zero() {
+            self.invalidator.cancel_frame_budget_retry();
+            return false;
+        }
+
+        if options.force_render || self.frame_budget_resize_pending {
+            self.sync_chrome_state();
+            self.draw_platform_frame(options, cx);
+        } else if options.require_presentation {
+            // An expose or surface retry may need a buffer now, but it doesn't need new animation
+            // state. Leave ordinary redraw demand for its deadline.
+            self.present(cx);
+        } else if !self.needs_draw() && !self.needs_present.get() {
+            return false;
+        }
+
+        if self.needs_draw() || self.needs_present.get() {
+            self.invalidator.retry_after_frame_budget(delay, cx);
+        } else {
+            self.invalidator.cancel_frame_budget_retry();
+        }
+        self.platform_window.pause_frames();
+        true
+    }
+
+    fn draw_platform_frame(&mut self, options: crate::RequestFrameOptions, cx: &mut App) {
+        #[cfg(feature = "profiler")]
+        self.window_profiler.record_frame_signal(options.signal_at);
+        if options.force_render {
+            // Bypass cached view reuse after a GPU device recovery.
+            self.refresh();
+        }
+        let arena_clear_needed = self.draw(cx);
+        self.present(cx);
+        arena_clear_needed.clear(cx);
     }
 
     /// Schedule a frame to be drawn on the next animation frame.
@@ -3277,8 +3403,16 @@ impl Window {
     /// notifies observers. Normally called automatically by the platform's resize and move
     /// callbacks, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
-        self.scale_factor = self.platform_window.scale_factor();
-        self.viewport_size = self.platform_window.content_size();
+        let scale_factor = self.platform_window.scale_factor();
+        let viewport_size = self.platform_window.content_size();
+        if self.min_frame_interval.is_some()
+            && (scale_factor != self.scale_factor || viewport_size != self.viewport_size)
+        {
+            self.frame_budget_resize_pending = true;
+            self.invalidator.cancel_frame_budget_retry();
+        }
+        self.scale_factor = scale_factor;
+        self.viewport_size = viewport_size;
         self.mouse_position = self.platform_window.mouse_position();
         self.platform_window.a11y_update_window_bounds();
 
@@ -4179,6 +4313,7 @@ impl Window {
             self.refresh();
         }
         self.last_drawn_drawable_size = Some(self.drawable_size());
+        self.frame_budget_resize_pending = false;
         self.needs_present.set(true);
 
         #[cfg(feature = "profiler")]

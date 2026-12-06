@@ -3210,6 +3210,7 @@ extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) 
                 lock.stop_display_link();
                 drop(lock);
                 callback(RequestFrameOptions {
+                    require_presentation: true,
                     signal_at,
                     signal_source: FrameRequestSource::NativeCallback,
                     ..Default::default()
@@ -3336,6 +3337,7 @@ extern "C" fn display_layer(this: &Object, _: Sel, _: id) {
         lock.stop_display_link();
         drop(lock);
         callback(RequestFrameOptions {
+            require_presentation: true,
             signal_at,
             signal_source: FrameRequestSource::NativeCallback,
             ..Default::default()

@@ -159,6 +159,10 @@ with them.
   scope, as dispatch does. A keystroke whose interceptor stops propagation reaches no key
   listener; upstream still ran the first capture listener. `Window::focused_input_is_composing`
   reports whether the focused input holds marked text.
+- `Window::set_min_frame_interval` caps ordinary active-window frames, including native
+  animations. Resizes and required native presentations are still serviced while work is
+  waiting. AppKit marks synchronous layer-display and key-window presentations explicitly;
+  ordinary display-link ticks remain budgeted. There is no cap unless the caller sets one.
 - A div's scroll extent measures absolutely positioned children from the container's origin
   without adding its padding again (in-flow content still gets the padding), and a container
   without in-flow children has no content size; upstream added the padding to the union of all
