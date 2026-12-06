@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Capture one native Wayland test window, never the developer's desktop.
+set -euo pipefail
+
+usage() { echo 'Usage: capture-window [--drive SCRIPT] OUTPUT.png -- BINARY [ARGS...]' >&2; exit 2; }
+driver=
+if [[ ${1:-} == --drive ]]; then
+    (( $# >= 2 )) || usage
+    driver=$(realpath -e -- "$2")
+    [[ -x $driver ]] || usage
+    shift 2
+fi
+(( $# >= 3 )) && [[ $2 == -- ]] || usage
+output=$(realpath -m -- "$1")
+shift 2
+[[ ! -e $output ]] || { echo "Refusing to overwrite $output" >&2; exit 1; }
+app=$(command -v -- "$1")
+app=$(realpath -e -- "$app")
+shift
+runtime=$(mktemp -d)
+trap 'rm -rf -- "$runtime"' EXIT
+mkdir -m 700 "$runtime/home"
+printf '%s\n' 'xwayland disable' 'output * mode 1920x1080' 'default_border none' \
+    'for_window [all] floating enable, border none' > "$runtime/config"
+
+# No inherited display, input socket, clipboard, user config, or session bus. This is
+# display isolation for a trusted fixture binary, not a filesystem or network sandbox.
+env -i PATH=/usr/bin:/bin HOME="$runtime/home" XDG_RUNTIME_DIR="$runtime" LANG=C.UTF-8 \
+    WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
+    ${VK_DRIVER_FILES:+"VK_DRIVER_FILES=$VK_DRIVER_FILES"} \
+    dbus-run-session -- bash -euo pipefail -s -- "$output" "$driver" "$app" "$@" <<'CAPTURE'
+output=$1 driver=$2
+shift 2
+sway -c "$XDG_RUNTIME_DIR/config" >"$XDG_RUNTIME_DIR/sway.log" 2>&1 &
+wm=$!
+cleanup() {
+    if [[ -n ${client:-} ]]; then kill "$client" 2>/dev/null || :; fi
+    kill "$wm" 2>/dev/null || :
+    wait || :
+}
+trap cleanup EXIT
+shopt -s nullglob
+for ((i=0; i<200; i++)); do
+    sockets=("$XDG_RUNTIME_DIR"/sway-ipc.*.sock)
+    displays=("$XDG_RUNTIME_DIR"/wayland-*)
+    if (( ${#sockets[@]} == 1 )) && [[ -S ${displays[0]:-} ]]; then break; fi
+    kill -0 "$wm" 2>/dev/null || { cat "$XDG_RUNTIME_DIR/sway.log" >&2; exit 1; }
+    sleep .05
+done
+[[ -S ${sockets[0]:-} && -S ${displays[0]:-} ]] || { echo 'Private compositor did not start' >&2; exit 1; }
+export SWAYSOCK=${sockets[0]} WAYLAND_DISPLAY=${displays[0]##*/}
+"$@" & client=$!
+# Accept only one mapped toplevel, owned by the launched process. Never substitute
+# the focused window or the full output if the target is missing or ambiguous.
+geometry() {
+    swaymsg -rt get_tree | jq -er --argjson pid "$client" '
+        [.. | objects | select(.pid != null)] |
+        select(length == 1 and .[0].pid == $pid and .[0].visible) | .[0].rect |
+        select(.width > 0 and .height > 0) | "\(.x),\(.y) \(.width)x\(.height)"'
+}
+for ((i=0; i<200; i++)); do
+    if geometry >/dev/null; then break; fi
+    kill -0 "$client" 2>/dev/null || { echo 'Fixture exited before mapping its window' >&2; exit 1; }
+    sleep .05
+done
+geometry >/dev/null || { echo 'Expected exactly one visible window owned by the fixture' >&2; exit 1; }
+if [[ -n $driver ]]; then VSP_CAPTURE_PID=$client timeout 30 "$driver"; fi
+bounds=$(geometry)
+grim -g "$bounds" "$XDG_RUNTIME_DIR/capture.png"
+# Publish only a complete image; no overwrite, including a concurrent capture.
+(set -o noclobber; cat "$XDG_RUNTIME_DIR/capture.png" > "$output")
+CAPTURE
