@@ -879,24 +879,24 @@ fn opening_focus_moves_after_attach_and_closing_restores_the_prior_owner() {
         .unwrap();
     f.host.flush();
     assert!(f.focused_is(0, false));
-    // Open without letting frames run: the layer's subtree is not attached yet, focus has not
-    // moved.
-    let menu2 = f.menu(0);
+    // Inside the opening update the old frame still routes input to the trigger.
     f.host
         .app()
         .update_window(window, |_, window, cx| {
-            menu2.update(cx, |menu, cx| menu.open(window, cx))
+            menu.update(cx, |menu, cx| {
+                menu.open(window, cx);
+                assert!(menu.trigger_focus().is_focused(window));
+                assert!(!menu.layer_focus().is_mounted(window));
+            })
         })
         .unwrap();
     assert!(
-        f.focused_is(0, false),
-        "focus stays until the layer is attached"
+        f.rect(0, MenuPart::Surface).is_some(),
+        "the first draw paints the menu"
     );
-    f.host.flush();
-    assert!(
-        f.focused_is(0, true),
-        "the layer takes focus after attaching"
-    );
+    assert!(f.focused_is(0, true), "the first draw gives the menu focus");
+    f.host.key_down("down", false, None).unwrap();
+    assert_eq!(f.active(0), Some(0), "the first key navigates the menu");
     // Closing returns focus to the captured owner.
     f.close(0);
     assert!(f.focused_is(0, false), "focus returned to the trigger");

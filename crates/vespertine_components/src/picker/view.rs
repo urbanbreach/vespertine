@@ -4,9 +4,8 @@
 //! is one dismissal layer at priority [`PRIORITY`] (above ordinary menus; menus it opens pass a
 //! higher explicit priority) anchored near the top center of the window, with
 //!
-//! * the query field ([`TextField`], CMP-007), focused once it is attached to the dispatch tree
-//!   (the layer's two-frame opening focus); [`Picker::is_claiming_focus`] says the claim is still
-//!   pending so an application does not restore focus elsewhere meanwhile;
+//! * the query field ([`TextField`], CMP-007), focused on the opening frame;
+//!   [`Picker::is_claiming_focus`] says whether the field is still waiting to receive focus;
 //! * optional scope tabs (Tab and Shift-Tab step with wraparound, Ctrl-1..9 select directly);
 //! * sections of navigable rows built by the owner's section provider at every render, so the
 //!   picker is not coupled to any data source ([`PickerSources`](super::driver::PickerSources)
@@ -527,7 +526,7 @@ impl Picker {
     }
 
     /// Opens the picker: applies the reopen policy, captures the focus owner, joins the
-    /// dismissal stack at priority 2 and focuses the query field once it is attached (R17).
+    /// dismissal stack at priority 2 and focuses the query field on the opening frame (R17).
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.open.is_some() {
             return;
@@ -577,7 +576,8 @@ impl Picker {
     }
 
     /// Closes the picker: Escape stops reaching it, focus returns to the captured owner if it is
-    /// still mounted, otherwise to the window default (R17), and the close callback runs.
+    /// still mounted, otherwise to the parent layer or the window default (R17), and the close
+    /// callback runs.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(open) = self.open.take() else {
             return;

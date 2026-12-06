@@ -320,12 +320,29 @@ pub fn layers(window: &Window, cx: &App) -> Vec<LayerId> {
 
 /// The top layer of `window`, the one that owns Escape.
 pub fn top_layer(window: &Window, cx: &App) -> Option<LayerId> {
-    layers(window, cx).last().copied()
+    let shared = read(cx)?;
+    let state = shared.0.borrow();
+    let layers = state.windows.get(&window.window_handle().window_id())?;
+    layers.last().map(|entry| entry.id)
 }
 
 /// Whether `id` is the top layer of `window`.
 pub fn is_top_layer(window: &Window, cx: &App, id: LayerId) -> bool {
     top_layer(window, cx) == Some(id)
+}
+
+/// Finds a mounted focus scope below a dismissed layer, even if its opener has unmounted.
+pub(super) fn focus_scope_below(window: &Window, cx: &App, id: LayerId) -> Option<FocusHandle> {
+    let shared = read(cx)?;
+    let state = shared.0.borrow();
+    let layers = state.windows.get(&window.window_handle().window_id())?;
+    layers
+        .iter()
+        .rev()
+        .filter(|entry| entry.id < id)
+        .filter_map(|entry| entry.scope.as_ref())
+        .find(|scope| scope.is_mounted(window))
+        .cloned()
 }
 
 /// Records the painted bounds of a layer (called every frame by its press probe).

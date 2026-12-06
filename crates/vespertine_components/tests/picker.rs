@@ -452,7 +452,7 @@ fn files(rows: &[&str]) -> Result<Answer<String>, String> {
 }
 
 #[test]
-fn opening_focuses_the_field_joins_the_stack_at_priority_two_and_closing_restores_focus() {
+fn the_picker_routes_the_first_key_to_its_query_field_and_restores_focus_on_close() {
     require_backend!();
     let mut f = fixture(Spec::new());
     let doc = f.doc.clone();
@@ -462,11 +462,28 @@ fn opening_focuses_the_field_joins_the_stack_at_priority_two_and_closing_restore
         .update_window(window, |_, window, cx| doc.focus(window, cx))
         .unwrap();
     f.settle();
-    f.open();
+    let field = f.read(|picker, cx| picker.field().read(cx).focus_handle(cx).id());
+    f.host.set_focus_trace_capacity(16);
+    let picker = f.picker.clone();
+    f.host
+        .app()
+        .update_window(window, |_, window, cx| {
+            picker.update(cx, |picker, cx| picker.open(window, cx))
+        })
+        .unwrap();
     assert!(f.is_open());
     assert_eq!(f.layer_count(), 1);
     assert!(f.field_focused(), "focus moved to the field once attached");
     assert!(!f.read(|picker, _| picker.is_claiming_focus()));
+    let focus = f.host.take_focus_trace();
+    assert_eq!(
+        focus.first().map(|sample| sample.target),
+        Some(Some(field)),
+        "the first draw after opening must not keep the document or focus the card: {focus:?}"
+    );
+    assert!(focus.iter().all(|sample| sample.target == Some(field)));
+    f.host.simulate_keystrokes("s", None).unwrap();
+    assert_eq!(f.read(|picker, _| picker.query().to_owned()), "s");
     // The card is painted, a key context carries the picker's bindings.
     let card = f.rect(PickerPart::Card);
     assert!(card.2 > 400., "{card:?}");

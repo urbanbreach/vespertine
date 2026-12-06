@@ -1,6 +1,9 @@
 //! Opening and closing focus of a dismissal layer (CMP-002 R9-R11).
 
-use super::dismiss::{DismissHandler, EscapeHandler, LayerId, LayerRegistration, unregister_layer};
+use super::dismiss::{
+    DismissHandler, EscapeHandler, LayerId, LayerRegistration, focus_scope_below, is_top_layer,
+    unregister_layer,
+};
 use std::rc::{Rc, Weak};
 use vespertine::{App, FocusHandle, Window};
 
@@ -102,9 +105,8 @@ struct LayerState {
 }
 
 /// Opens a layer: captures the current focus owner (before the layer's elements mount),
-/// registers it on top of the window's stack and schedules the opening focus for after its
-/// subtree is attached to the dispatch tree (the deferred layer is not attached on its first
-/// frame, so focus moves two frames later, as the base popover menu does).
+/// registers it on top of the window's stack and assigns initial focus at the end of the
+/// opening event, before the next draw. That first draw attaches the target and routes keys to it.
 pub fn open_layer(window: &mut Window, cx: &mut App, options: LayerOptions) -> LayerHandle {
     let prior = window.focused(cx);
     let registration = LayerRegistration::scoped(
@@ -124,29 +126,20 @@ pub fn open_layer(window: &mut Window, cx: &mut App, options: LayerOptions) -> L
     }));
     let initial = options.initial_focus;
     let focus_handle = handle.downgrade();
-    window.on_next_frame(move |window, _cx| {
-        window.on_next_frame(move |window, cx| {
-            let Some(handle) = focus_handle.upgrade() else {
-                return;
-            };
-            if !is_layer_registered(window, cx, handle.id()) {
-                return;
-            }
-            let target = match initial.pick(handle.prior_focus(), window, cx) {
-                FocusPick::Default => Some(handle.0.layer_focus.clone()),
-                FocusPick::Suppress => None,
-                FocusPick::Handle(handle) => Some(handle),
-            };
-            if let Some(target) = target {
-                target.focus(window, cx);
-            }
-        });
+    window.defer(cx, move |window, cx| {
+        let Some(handle) = focus_handle.upgrade() else {
+            return;
+        };
+        if !is_top_layer(window, cx, handle.id()) {
+            return;
+        }
+        match initial.pick(handle.prior_focus(), window, cx) {
+            FocusPick::Default => handle.0.layer_focus.focus(window, cx),
+            FocusPick::Suppress => {}
+            FocusPick::Handle(target) => target.focus(window, cx),
+        }
     });
     handle
-}
-
-fn is_layer_registered(window: &Window, cx: &App, id: LayerId) -> bool {
-    super::dismiss::layers(window, cx).contains(&id)
 }
 
 impl LayerHandle {
@@ -181,7 +174,8 @@ impl LayerHandle {
     /// R10. `final_focus` first: a handle or a function result always focuses; suppression
     /// leaves focus alone. Without one (default), focus returns to the captured owner only if
     /// focus is still inside the layer or nowhere; when that owner is no longer mounted the
-    /// fallback is the owning trigger if mounted, otherwise the window's default (no focus).
+    /// fallback is the owning trigger if mounted, then a layer scope below this one, then the
+    /// window's default (no focus).
     fn restore_focus(&self, window: &mut Window, cx: &mut App) {
         let state = &self.0;
         match state.final_focus.pick(state.prior.as_ref(), window, cx) {
@@ -195,7 +189,9 @@ impl LayerHandle {
         let layer = &state.layer_focus;
         let still_here = match window.focused(cx) {
             None => true,
-            Some(focused) => focused == *layer || layer.contains(&focused, window),
+            Some(focused) => {
+                focused == *layer || !focused.is_mounted(window) || layer.contains(&focused, window)
+            }
         };
         if !still_here {
             return;
@@ -209,9 +205,12 @@ impl LayerHandle {
             .into_iter()
             .chain(second)
             .find(|handle| handle.is_mounted(window));
-        match target {
-            Some(target) => target.clone().focus(window, cx),
-            None => window.blur(cx),
+        if let Some(target) = target {
+            target.focus(window, cx);
+        } else if let Some(scope) = focus_scope_below(window, cx, self.id()) {
+            scope.focus(window, cx);
+        } else {
+            window.blur(cx);
         }
     }
 }
