@@ -8,15 +8,18 @@ use crate::{
     types::{NativeEvent, Viewport, logical_size},
 };
 use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
     path::Path,
     rc::Rc,
     sync::{Arc, LazyLock},
     time::Duration,
 };
 use vespertine::{
-    AnyView, AnyWindowHandle, App, AppContext as _, AssetSource, Bounds, Entity,
-    HeadlessAppContext, MotionClock, PaintObserver, PlatformHeadlessRenderer, PlatformTextSystem,
-    Render, RequestFrameOptions, Scene, Window, WindowBounds, WindowOptions, point, px,
+    AnyView, AnyWindowHandle, App, AppContext as _, AssetSource, Bounds, Entity, FocusId, Global,
+    HeadlessAppContext, KeyContext, MotionClock, PaintObserver, PlatformHeadlessRenderer,
+    PlatformTextSystem, Render, RequestFrameOptions, Scene, Window, WindowBounds, WindowId,
+    WindowOptions, point, px,
 };
 
 /// Default viewport width in logical pixels when none is given.
@@ -40,6 +43,53 @@ pub type EventDispatcher = Box<dyn FnMut(NativeEvent)>;
 
 /// Observes the scene of every frame the host draws, as handed to the renderer.
 pub type SceneObserver = Box<dyn FnMut(&Scene)>;
+
+/// Keyboard focus at the start of a draw, before that frame lays out its elements.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FocusTraceEntry {
+    /// One-based draw number since focus tracing was enabled.
+    pub frame: u64,
+    /// The requested focus identity, which can be compared with `FocusHandle::id`.
+    pub target: Option<FocusId>,
+    /// Whether `target` was already attached in the previous frame.
+    pub was_mounted: bool,
+    /// The requested target's key context path through the previous frame.
+    pub dispatch_contexts: Vec<KeyContext>,
+}
+
+struct FocusTrace {
+    window: WindowId,
+    capacity: usize,
+    frame: Cell<u64>,
+    entries: RefCell<VecDeque<FocusTraceEntry>>,
+}
+
+impl Global for FocusTrace {}
+
+impl FocusTrace {
+    fn record(&self, window: &Window, cx: &App) {
+        let mut entries = self.entries.borrow_mut();
+        let frame = self.frame.get() + 1;
+        self.frame.set(frame);
+        if entries.len() == self.capacity {
+            entries.pop_front();
+        }
+        let focus = window.focused(cx);
+        let was_mounted = focus
+            .as_ref()
+            .is_some_and(|handle| handle.is_mounted(window));
+        entries.push_back(FocusTraceEntry {
+            frame,
+            target: focus.map(|handle| handle.id()),
+            was_mounted,
+            dispatch_contexts: if was_mounted {
+                window.context_stack()
+            } else {
+                Vec::new()
+            },
+        });
+    }
+}
 
 /// Wraps a renderer so that every scene it is given is shown to an observer first.
 struct ObservingRenderer {
@@ -274,8 +324,13 @@ impl TestHost {
             let complete_frames = options.complete_frames;
             cx.set_global(PaintObserver {
                 on_text: Rc::new(move |painted| text_log.push_text(&painted.text)),
-                on_frame_start: Some(Rc::new(move |window, _cx| {
+                on_frame_start: Some(Rc::new(move |window, cx| {
                     frame_log.begin_frame();
+                    if let Some(trace) = cx.try_global::<FocusTrace>()
+                        && trace.window == window.window_handle().window_id()
+                    {
+                        trace.record(window, cx);
+                    }
                     if complete_frames {
                         window.refresh();
                     }
@@ -351,6 +406,35 @@ impl TestHost {
     /// The handle of the offscreen window.
     pub fn window(&self) -> AnyWindowHandle {
         self.window
+    }
+
+    /// Starts a new focus trace retaining at most `capacity` samples, newest last.
+    /// A capacity of zero disables tracing and discards buffered samples.
+    pub fn set_focus_trace_capacity(&mut self, capacity: usize) {
+        let window = self.window.window_id();
+        self.cx.update(|cx| {
+            if capacity > 0 {
+                cx.set_global(FocusTrace {
+                    window,
+                    capacity,
+                    frame: Cell::default(),
+                    entries: RefCell::default(),
+                });
+            } else if cx.has_global::<FocusTrace>() {
+                cx.remove_global::<FocusTrace>();
+            }
+        });
+    }
+
+    /// Drains the buffered focus samples in draw order without forcing a frame.
+    /// Frame numbers continue until the trace is reset.
+    pub fn take_focus_trace(&mut self) -> Vec<FocusTraceEntry> {
+        self.cx.update(|cx| {
+            cx.try_global::<FocusTrace>()
+                .map_or_else(Vec::new, |trace| {
+                    trace.entries.borrow_mut().drain(..).collect()
+                })
+        })
     }
 
     /// The paint log of the last drawn frame.

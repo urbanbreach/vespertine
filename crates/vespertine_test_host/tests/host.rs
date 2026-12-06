@@ -3,10 +3,10 @@
 use serde_json::json;
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use vespertine::{
-    AnyElement, App, AppContext as _, Bounds, Context, InteractiveElement, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
-    ShapedLine, Styled, TextAlign, TextRun, UniformListScrollHandle, Window, black, canvas, div,
-    point, px, rgb, uniform_list,
+    AnyElement, App, AppContext as _, Bounds, Context, FocusHandle, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
+    Render, ShapedLine, Styled, TextAlign, TextRun, UniformListScrollHandle, Window, black, canvas,
+    div, point, px, rgb, uniform_list,
 };
 use vespertine_test_host::{
     HostError, HostEvents, HostOptions, NativeEvent, PaintLog, RetainedHost, TestHost, TreeNode,
@@ -832,6 +832,87 @@ fn dev_006_focus_traversal_and_identity() {
         by_test_id(&mut host, "name").custom_props["value"],
         json!("xy")
     );
+}
+
+struct FocusTraceTargets {
+    first: FocusHandle,
+    later: FocusHandle,
+}
+
+impl Render for FocusTraceTargets {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .child(
+                div()
+                    .size(px(20.))
+                    .track_focus(&self.first)
+                    .key_context("First"),
+            )
+            .child(
+                div()
+                    .size(px(20.))
+                    .track_focus(&self.later)
+                    .key_context("Later"),
+            )
+    }
+}
+
+#[test]
+fn dev_006_focus_trace_keeps_distinct_frame_routes_in_a_bounded_buffer() {
+    require_backend!();
+    let mut handles = None;
+    let mut host = TestHost::with_view(HostOptions::with_size(100., 60.), |_, cx| {
+        let first = cx.focus_handle();
+        let later = cx.focus_handle();
+        handles = Some((first.clone(), later.clone()));
+        cx.new(|_| FocusTraceTargets { first, later })
+    })
+    .expect("host");
+    let (first, later) = handles.expect("focus handles");
+    let (first_id, later_id) = (first.id(), later.id());
+    assert!(host.take_focus_trace().is_empty(), "disabled by default");
+
+    host.set_focus_trace_capacity(2);
+    host.paint_frame(); // The first sample has no focus and will be evicted.
+    let window = host.window();
+    host.app()
+        .update_window(window, |_, window, cx| {
+            first.focus(window, cx);
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |window, cx| later.focus(window, cx));
+            });
+        })
+        .unwrap();
+    host.flush();
+
+    let trace = host.take_focus_trace();
+    let [first, later] = trace.as_slice() else {
+        panic!("expected two retained samples, got {trace:?}");
+    };
+    assert!(first.frame > 1, "the older unfocused frame was evicted");
+    assert_eq!(later.frame, first.frame + 1);
+    assert_eq!(first.target, Some(first_id));
+    assert_eq!(later.target, Some(later_id));
+    assert!(
+        first
+            .dispatch_contexts
+            .iter()
+            .any(|ctx| ctx.contains("First"))
+    );
+    assert!(
+        later
+            .dispatch_contexts
+            .iter()
+            .any(|ctx| ctx.contains("Later"))
+    );
+    assert!(
+        host.take_focus_trace().is_empty(),
+        "reading drains the trace"
+    );
+
+    host.set_focus_trace_capacity(0);
+    host.paint_frame();
+    assert!(host.take_focus_trace().is_empty());
 }
 
 #[test]

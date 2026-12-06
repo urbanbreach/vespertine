@@ -45,6 +45,7 @@
 //! | Pointer | [`TestHost::click`], [`TestHost::mouse_down`], [`TestHost::mouse_up`], [`TestHost::mouse_move`], [`TestHost::mouse_exit`], [`TestHost::scroll_wheel`], [`TestHost::drag_select`] |
 //! | Keyboard and files | [`TestHost::simulate_keystrokes`], [`TestHost::key_down`], [`TestHost::key_up`], [`TestHost::file_drop`] |
 //! | Focus | [`TestHost::focus_element`], [`TestHost::focused_element`], [`TestHost::focus_next`], [`TestHost::focus_previous`], [`TestHost::focus_next_within`], [`TestHost::focus_previous_within`], [`TestHost::on_key_event`] |
+//! | Focus trace | [`TestHost::set_focus_trace_capacity`], [`TestHost::take_focus_trace`] |
 //! | Retained tree | [`TestHost::serialize_tree`], [`TestHost::element_by_id`], [`TestHost::elements_by_type`], [`TestHost::elements_by_text`], [`TestHost::elements_by_test_id`], [`TestHost::root_element`], [`TestHost::element_count`] |
 //! | Painted frame | [`TestHost::painted_text`], [`TestHost::painted_washes`], [`TestHost::element_bounds`], [`TestHost::elements_at`], [`TestHost::accessibility_tree`] |
 //! | Scrolling, selection | [`TestHost::scroll_offset`], [`TestHost::list_anchor`], [`TestHost::scroll_to`], [`TestHost::scroll_to_item`], [`TestHost::scroll_into_view`], [`TestHost::selected_text`], [`TestHost::clear_selection`], [`TestHost::on_selection_change`] |
@@ -100,9 +101,9 @@ pub use error::{HostError, HostResult};
 pub use events::HostEvents;
 #[cfg(feature = "offscreen")]
 pub use host::{
-    DEFAULT_HEIGHT, DEFAULT_SCALE_FACTOR, DEFAULT_WIDTH, EventDispatcher, HostOptions,
-    MAX_FRAMES_PER_FLUSH, OFFSCREEN_ORIGIN, RendererFactory, SceneObserver, TestHost, is_available,
-    unavailable_reason,
+    DEFAULT_HEIGHT, DEFAULT_SCALE_FACTOR, DEFAULT_WIDTH, EventDispatcher, FocusTraceEntry,
+    HostOptions, MAX_FRAMES_PER_FLUSH, OFFSCREEN_ORIGIN, RendererFactory, SceneObserver, TestHost,
+    is_available, unavailable_reason,
 };
 pub use paint_log::PaintLog;
 pub use tree::RetainedHost;
