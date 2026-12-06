@@ -60,8 +60,9 @@ impl TestHost {
         self.collect(|node| node.test_id.as_deref() == Some(test_id))
     }
 
-    /// The strings painted in the last frame, in paint order, including text painted by custom
-    /// elements that has no retained text node.
+    /// The strings painted in the last frame, in paint order, including text from custom
+    /// elements. A later layer can cover a string in this log. Use [`Self::screenshot_image`]
+    /// to check visibility, and check the resulting state after a click or Escape.
     pub fn painted_text(&self) -> Vec<String> {
         self.log.painted_text()
     }
@@ -78,6 +79,8 @@ impl TestHost {
     }
 
     /// Identities of the elements whose last-painted bounds contain `(x, y)`, topmost first.
+    /// This is a geometry query, not a pointer dispatch: a clipping ancestor or an occluding
+    /// layer can keep an action from receiving a click inside its recorded bounds.
     pub fn elements_at(&self, x: f64, y: f64) -> Vec<u64> {
         self.log.elements_at(x, y)
     }

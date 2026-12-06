@@ -68,6 +68,7 @@ fn three_rows() -> Vec<PopupMenuItem> {
 struct Shared {
     menus: Rc<RefCell<Vec<Entity<PopupMenu>>>>,
     background_clicks: Rc<Cell<u32>>,
+    background_label: Option<&'static str>,
     root_keys: Rc<Cell<u32>>,
     selections: Rc<RefCell<Vec<(usize, usize)>>>,
     /// Wrap every trigger in a clipping ancestor of the trigger's own size.
@@ -97,6 +98,7 @@ impl Render for Root {
                     .top(self.background.origin.y)
                     .w(self.background.size.width)
                     .h(self.background.size.height)
+                    .children(self.shared.background_label)
                     .on_click(move |_, _, _| clicks.set(clicks.get() + 1)),
             );
         let _ = cx;
@@ -352,6 +354,33 @@ fn entrance_starts_two_pixels_toward_the_trigger_and_settles() {
     assert!(mid.1 > 50. && mid.1 < 52., "settling: {mid:?}");
     f.settle();
     assert_rect(f.rect(0, MenuPart::Surface), (12., 52., 180., 104.), "rest");
+}
+
+#[test]
+fn empty_menu_leaves_the_underlying_pixels_and_action_available() {
+    require_backend!();
+    let mut f = build_fixture(
+        Shared {
+            background_label: Some("Change not applied"),
+            ..Shared::default()
+        },
+        (240., 120.),
+        window_bounds(12., 52., 180., 24.),
+        vec![MenuSpec::new((12., 12.), vec![])],
+    );
+    let before = f.host.screenshot_image().unwrap();
+    assert!(
+        f.host
+            .painted_text()
+            .iter()
+            .any(|text| text == "Change not applied")
+    );
+    f.click(100., 30.);
+    f.open(0);
+    let after = f.host.screenshot_image().unwrap();
+    assert_eq!(before, after);
+    f.click(100., 58.);
+    assert_eq!(f.shared.background_clicks.get(), 1);
 }
 
 // ---- A3 -------------------------------------------------------------------------------------

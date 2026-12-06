@@ -222,9 +222,9 @@ impl PopupMenu {
         self.items.iter().map(|item| !item.disabled).collect()
     }
 
-    /// Opens the menu (no-op when it is open).
+    /// Opens a nonempty menu. An empty menu never paints a card or takes focus.
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.popup.is_open() {
+        if self.items.is_empty() || self.popup.is_open() {
             return;
         }
         let view = cx.entity().downgrade();
@@ -432,7 +432,7 @@ impl Render for PopupMenu {
             menu
         });
 
-        div()
+        let trigger = div()
             .id(self.id.clone())
             .role(Role::Button)
             .relative()
@@ -444,6 +444,13 @@ impl Render for PopupMenu {
             .rounded(tokens.button_radius)
             .bg(tokens.control_surface)
             .text_color(tokens.text)
+            .child(self.label.clone())
+            .child(self.trigger.probe())
+            .children(self.observe(MenuPart::Trigger));
+        if self.items.is_empty() {
+            return trigger.aria_disabled(true).opacity(tokens.disabled_opacity);
+        }
+        trigger
             .track_focus(&self.trigger_focus)
             .on_mouse_down(
                 MouseButton::Left,
@@ -468,9 +475,6 @@ impl Render for PopupMenu {
                     this.open(window, cx);
                 }
             }))
-            .child(self.label.clone())
-            .child(self.trigger.probe())
-            .children(self.observe(MenuPart::Trigger))
             .children(menu)
     }
 }
