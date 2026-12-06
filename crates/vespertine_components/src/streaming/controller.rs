@@ -43,6 +43,15 @@ pub enum Commit {
     ReplaceInPlace(Range<usize>),
 }
 
+/// A reading position saved before temporary navigation on the same streaming list.
+///
+/// The key identifies a detached reader's row even if it moves while the checkpoint is held.
+/// A live reader instead returns to the current tail, including items appended since capture.
+#[derive(Clone, Debug)]
+pub struct ReadingPosition<K> {
+    anchor: Option<(ListOffset, Option<K>)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum HoldPhase {
     Entering,
@@ -349,6 +358,50 @@ impl FollowController {
     }
 
     // Explicit navigation (R15).
+
+    /// Captures the current reading position without moving the viewport or changing follow.
+    ///
+    /// `key_at` is called for the detached reader's anchor row, if present. Supply the owner's
+    /// stable row key so restoration can find the same row after insertions or reordering.
+    pub fn reading_position<K>(
+        &self,
+        key_at: impl FnOnce(usize) -> Option<K>,
+    ) -> ReadingPosition<K> {
+        ReadingPosition {
+            anchor: (!self.is_pinned()).then(|| {
+                let offset = self.list.logical_scroll_top();
+                let key = (offset.item_ix < self.list.item_count())
+                    .then(|| key_at(offset.item_ix))
+                    .flatten();
+                (offset, key)
+            }),
+        }
+    }
+
+    /// Ends temporary navigation and restores the checkpoint immediately. A detached reader's
+    /// signed intra-row offset is preserved. If the key is gone, use the saved index clamped to
+    /// the current list. A reader who was following live output resumes at the newest tail.
+    pub fn restore_reading_position<K>(
+        &self,
+        position: ReadingPosition<K>,
+        row_for_key: impl FnOnce(K) -> Option<usize>,
+        window: &mut Window,
+    ) {
+        self.begin_scroll_navigation();
+        if let Some((mut offset, key)) = position.anchor {
+            let count = self.list.item_count();
+            offset.item_ix = key
+                .and_then(row_for_key)
+                .filter(|&row| row < count)
+                .unwrap_or_else(|| offset.item_ix.min(count.saturating_sub(1)));
+            self.list.scroll_to(offset);
+            self.after_programmatic_move();
+        } else {
+            self.inner.borrow_mut().policy.set_pinned(true);
+            self.land();
+        }
+        window.refresh();
+    }
 
     /// Claims the viewport: discards holds, navigation and the spring, and unpins; the
     /// destination may re-pin at the end through R4 on the user's next input.

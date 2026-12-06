@@ -211,6 +211,69 @@ fn a1_a_streaming_tail_stays_glued_until_the_user_detaches_and_the_anchor_never_
 }
 
 #[test]
+fn temporary_navigation_restores_a_partial_row_or_resumes_live_follow() {
+    require_backend!();
+    let mut heights = uniform(30, 40.0);
+    heights[8] = 140.0;
+    let mut f = fixture(heights);
+    let mut keys: Vec<_> = (0..30).collect();
+    f.with_window(|_, cx| cx.set_reduce_motion(true));
+    f.controller.set_tail_streaming(true);
+    let live = f.controller.reading_position(|row| keys.get(row).copied());
+    f.append(40.0);
+    assert!(f.controller.is_pinned() && f.distance() <= 0.5);
+
+    let controller = f.controller.clone();
+    f.with_window(move |window, cx| controller.scroll_to_row(8, window, cx));
+    f.frames(1);
+    f.wheel(-27.0);
+    let original_top = f.top_of(8);
+    assert!(
+        (original_top + 27.0).abs() <= 1.0,
+        "row top = {original_top}"
+    );
+    let detached = f.controller.reading_position(|row| keys.get(row).copied());
+
+    let controller = f.controller.clone();
+    f.with_window(move |window, cx| controller.scroll_to_row(20, window, cx));
+    f.frames(1);
+    assert_eq!(f.list.logical_scroll_top().item_ix, 20);
+    keys.insert(0, 100);
+    f.heights.borrow_mut().insert(0, 70.0);
+    f.commit(Commit::Splice {
+        old_range: 0..0,
+        new_count: 1,
+    });
+    f.append(180.0);
+    let controller = f.controller.clone();
+    f.with_window(move |window, _| {
+        controller.restore_reading_position(
+            detached,
+            |key| keys.iter().position(|&id| id == key),
+            window,
+        );
+    });
+    f.frames(1);
+    assert_eq!(f.list.logical_scroll_top().item_ix, 9);
+    assert!((f.top_of(9) - original_top).abs() <= 1.0);
+    f.append(180.0);
+    assert!(!f.controller.is_pinned());
+    assert!((f.top_of(9) - original_top).abs() <= 1.0);
+
+    // A queued animated jump must not pull the viewport away from the restored tail.
+    let controller = f.controller.clone();
+    f.with_window(move |window, cx| {
+        cx.set_reduce_motion(false);
+        controller.scroll_to_row(1, window, cx);
+        controller.restore_reading_position(live, |_| None, window);
+    });
+    f.frames(2);
+    assert!(f.controller.is_pinned() && f.distance() <= 0.5);
+    f.append(200.0);
+    assert!(f.controller.is_pinned() && f.distance() <= 0.5);
+}
+
+#[test]
 fn a1_a_wheel_up_notch_inside_the_band_does_not_re_pin() {
     require_backend!();
     let mut f = fixture(uniform(30, 40.0));

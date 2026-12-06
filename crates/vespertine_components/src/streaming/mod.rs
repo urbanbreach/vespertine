@@ -14,7 +14,7 @@ pub mod follow;
 pub mod history;
 pub mod overview;
 
-pub use controller::{Commit, FollowController};
+pub use controller::{Commit, FollowController, ReadingPosition};
 pub use follow::{
     FollowPolicy, NavigationTimeline, PinChange, Stepper, autoscroll_step, list_viewport_height,
     reservation_changed, reserved_height, teleport_excess,
