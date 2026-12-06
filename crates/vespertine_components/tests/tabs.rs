@@ -1005,3 +1005,35 @@ fn chips_expose_tab_semantics_with_selected_state_unsaved_suffix_and_close_label
     );
     assert_eq!(with_role("TabList").len(), 1);
 }
+
+#[vespertine::test]
+fn a_shared_pane_changes_its_tab_name_without_losing_focus(cx: &mut TestAppContext) {
+    let (fixture, cx) = setup(cx, &["editor"], Some("editor"), 300., |strip, _| strip);
+    cx.update(|window, _| window.set_a11y_active_for_tests(true));
+    cx.update(|window, app| {
+        window.blur(app);
+        window.focus_next(app);
+    });
+    fixture.strip.update(cx, |strip, cx| {
+        strip.update_tab(TabSpec::new("editor", "Edit rule").dirty(true), cx);
+        strip.update_tab(TabSpec::new("closed", "Late result"), cx);
+    });
+    redraw(cx);
+    let tree = cx.update(|window, cx| {
+        assert_eq!(
+            fixture.strip.read(cx).focused_tab(window),
+            Some(&id("editor"))
+        );
+        window.debug_a11y_tree_json().expect("active accessibility")
+    });
+    let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+    let mut tabs = tree["nodes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|node| node["aria"]["role"] == "Tab");
+    let current = &tabs.next().unwrap()["aria"];
+    assert_eq!(current["label"], "Edit rule, unsaved changes");
+    assert_eq!(current["selected"], true);
+    assert!(tabs.next().is_none());
+}

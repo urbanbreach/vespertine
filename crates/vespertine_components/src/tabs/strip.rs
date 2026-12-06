@@ -337,6 +337,18 @@ impl TabStrip {
         self.overlay_active = active;
     }
 
+    /// Updates the presentation of one existing pane without changing its selection, focus,
+    /// visit history or an in-progress drag. The chip and its accessible name both follow
+    /// the new spec. An update arriving after the tab closed does not reopen it.
+    pub fn update_tab(&mut self, spec: TabSpec, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == spec.id)
+            && *tab != spec
+        {
+            *tab = spec;
+            cx.notify();
+        }
+    }
+
     /// Replaces the tabs. A selection that is no longer listed is replaced by the policy's
     /// survivor as if the tab had been closed; closed tabs are forgotten.
     pub fn set_tabs(&mut self, tabs: Vec<TabSpec>, cx: &mut Context<Self>) {

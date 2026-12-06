@@ -220,11 +220,9 @@ impl Example {
 
     fn sync_dirty(&mut self, id: &TabId, dirty: bool, cx: &mut Context<Self>) {
         self.strip.update(cx, |strip, cx| {
-            let mut tabs = strip.specs().to_vec();
-            if let Some(tab) = tabs.iter_mut().find(|tab| &tab.id == id) {
-                tab.dirty = dirty;
+            if let Some(tab) = strip.specs().iter().find(|tab| &tab.id == id) {
+                strip.update_tab(tab.clone().dirty(dirty), cx);
             }
-            strip.set_tabs(tabs, cx);
         });
     }
 
