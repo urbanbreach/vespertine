@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Driver for scripts/capture-window and the dialog_modal_editor --interactive example.
+set -euo pipefail
+: "${VSP_CAPTURE_PID:?Run through scripts/capture-window}"
+[[ -S $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY && $SWAYSOCK == "$XDG_RUNTIME_DIR"/* ]]
+read -r geometry < <(swaymsg -rt get_tree | jq -er --argjson pid "$VSP_CAPTURE_PID" '
+    .. | objects | select(.pid == $pid and .focused) | .rect |
+    "\(.x),\(.y) \(.width)x\(.height)"')
+expect() {
+    local frame
+    for ((i=0; i<20; i++)); do
+        frame=$(grim -g "$geometry" - | tesseract stdin stdout 2>/dev/null)
+        if [[ $frame == *"$1"* && ( $# == 1 || $frame != *"${2:-}"* ) ]]; then return; fi
+        sleep .05
+    done
+    printf 'Unexpected dialog pixels:\n%s\n' "$frame" >&2; exit 1
+}
+# Keep keyboard capability advertised even between wtype invocations.
+wtype -s 30000 & keyboard=$!
+trap 'kill "$keyboard" 2>/dev/null || :' EXIT
+expect 'The quick brown fox'
+wtype -s 150 -k Tab -k Tab -k Return
+expect 'Pick a new name'
+wtype -M ctrl -k a -m ctrl 'Working draft'
+expect 'Working draft'
+wtype -k Escape
+expect 'The quick brown fox' 'Pick a new name'
+# Enter goes to the restored opener, without a click or forced focus.
+wtype -k Return
+expect 'Working draft'

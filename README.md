@@ -350,6 +350,23 @@ cargo run --release -p vespertine_scenes --bin vsp-scene-runner -- \
 
 The crate README describes the modes, how to add a scene and how to profile.
 
+For an interactive Linux regression, `scripts/capture-window` starts a private headless Sway
+session and captures only the window owned by the binary it launched. It needs Sway, `grim`,
+`jq` and `dbus-run-session`. Build the example first; pass the binary, not `cargo run`:
+
+```sh
+cargo build -p vespertine_components --example dialog_modal_editor
+scripts/capture-window target/dialog.png -- target/debug/examples/dialog_modal_editor --interactive
+```
+
+Pass `--drive ./driver` before the output path to exercise the mapped window before capture.
+The driver runs on the private seat and session bus: it can send keyboard input with `wtype`,
+inspect accessibility, and wait for the state it intends to capture. For example,
+`--drive scripts/qa/dialog-focus` opens the dialog, types into the focused field, dismisses
+with Escape and checks the draft on reopening. It also needs `wtype` and `tesseract`.
+An existing output file, missing window or ambiguous target is an error. This isolates the
+display, not the filesystem; use a trusted fixture with synthetic data.
+
 ## Platform status
 
 | Platform | Status |
