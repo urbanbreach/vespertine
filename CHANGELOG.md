@@ -4,6 +4,32 @@ Entries are grouped by release, newest first, and summarize what changed by area
 identifiers (for example `RND-003`) are the rows of [FEATURES.md](FEATURES.md), which lists the tests
 and examples that verify each one.
 
+## Unreleased
+
+### Changed
+
+- Transcript find can use the mounted list and restore a partially visible row together with
+  its follow state. Markdown exposes display text for searching rows that aren't mounted
+  (CMP-011, CMP-029).
+- A window can limit ordinary redraws without delaying an OS-required presentation (ANM-005).
+- A pane can change a tab's visible and accessible name without replacing its tab (CMP-017).
+  Switches can show which settings file changes and when the change applies (CMP-001).
+- A notice can offer a selectable command and a Copy button without running anything.
+  An owner can keep a delayed result beside its own content, out of global toast history
+  (CMP-018, CMP-028).
+- The test host can trace focus changes. Linux demo tooling can drive a private Wayland
+  seat and capture just the fixture window, without adding a production recording API (DEV-006).
+
+### Fixed
+
+- Empty menus no longer cover the content beneath them. A report opened by command can
+  use a fallback anchor when its usual trigger isn't mounted. Dismissing a nested review
+  restores focus to its parent even if the opener disappeared (CMP-002, CMP-003, CMP-020).
+- A diagram's source choice and keyboard-accessible toggle survive wrapping, resize and
+  virtual-row remounts when keyed to the same frame (CMP-013).
+- Small chart marks have inspection targets independent of their painted size. Missing
+  samples read “No data” rather than zero (CMP-024).
+
 ## 0.2.2 - 2026-11-04
 
 Scrolling up from a just-sent message works again. Every crate and JavaScript package carries
