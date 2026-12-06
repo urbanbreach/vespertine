@@ -1,5 +1,7 @@
-//! CMP-024 on the offscreen test host: painted marks, hover, readout stability, clipping,
-//! theme recoloring and degenerate data.
+//! CMP-024 on the offscreen test host: painted marks, pointer and accessibility inspection,
+//! readout stability, clipping, theme recoloring and degenerate data.
+
+mod controls_support;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -17,6 +19,8 @@ use vespertine_theme::{
     color::Color,
     selection::{AccentSelection, AppearanceMode, SurfacePreference, ThemeSelection},
 };
+
+use controls_support::{center, node};
 
 const PAD: f32 = 20.0;
 
@@ -183,6 +187,69 @@ fn readout_row_keeps_its_height_and_a_single_unnamed_series_has_no_legend() {
 }
 
 #[test]
+fn tiny_adjacent_bars_are_inspectable_without_inventing_values() {
+    require_backend!();
+    for horizontal in [false, true] {
+        let chart = Chart::new()
+            .horizontal(horizontal)
+            .x(["Tiny", "Zero", "Unmetered", "Tall"]
+                .map(str::to_owned)
+                .into())
+            .and_then(|chart| {
+                chart.series(vec![Series::new("Elapsed").values(vec![
+                    Some(0.0025),
+                    Some(0.0),
+                    None,
+                    Some(200.0),
+                ])])
+            })
+            .unwrap()
+            .format(NumberFormat::new().unit("ms"));
+        let (mut host, view) = host(chart);
+        let plan = plan(&mut host, &view);
+        let [
+            vespertine_components::chart::Mark::Bar { rect: tiny, .. },
+            _,
+        ] = plan.marks.as_slice()
+        else {
+            panic!("only the two nonzero measurements should draw bars");
+        };
+        let length = if horizontal { tiny.w } else { tiny.h };
+        assert!(length > 0.0 && length < 1.0);
+
+        let mut previous_end = None;
+        for (index, (category, value)) in [
+            ("Tiny", "2.5e-3 ms"),
+            ("Zero", "0 ms"),
+            ("Unmetered", "No data"),
+            ("Tall", "200 ms"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let label = format!("{category} · Elapsed: {value}");
+            let target = node(&mut host, "listItem", Some(&label));
+            let (x0, y0, x1, y1) = target.bounds();
+            let (start, end, size, expected_size) = if horizontal {
+                (y0, y1, x1 - x0, plan.bounds.w)
+            } else {
+                (x0, x1, y1 - y0, plan.bounds.h)
+            };
+            assert!((size / f64::from(host.scale_factor()) - f64::from(expected_size)).abs() < 0.1);
+            assert!(previous_end.is_none_or(|previous: f64| (previous - start).abs() < 0.1));
+            previous_end = Some(end);
+
+            let (x, y) = center(&mut host, &target);
+            host.mouse_move(x, y, None, "").unwrap();
+            host.flush();
+            assert_eq!(hover(&mut host, &view), Some(Hover::Category(index)));
+            let text = host.painted_text();
+            assert!(text.iter().any(|text| text == value), "{text:?}");
+        }
+    }
+}
+
+#[test]
 fn scatter_hover_picks_the_nearest_point_within_twelve_pixels() {
     require_backend!();
     let chart = Chart::new()
@@ -190,16 +257,24 @@ fn scatter_hover_picks_the_nearest_point_within_twelve_pixels() {
         .height(220.0)
         .series(vec![Series::new("p").points(vec![
             (1.0, 1.0),
-            (5.0, 9.0),
-            (9.0, 4.0),
+            (5.0, 4.0),
+            (5.18, 4.0),
+            (9.0, 9.0),
         ])])
         .unwrap();
     let (mut host, view) = host(chart);
     let plan = plan(&mut host, &view);
     let point = plan.points[1];
+    let neighbor = plan.points[2];
+    let target = node(&mut host, "listItem", Some("p · 5 · 4"));
+    let (x0, y0, x1, y1) = target.bounds();
+    let scale = f64::from(host.scale_factor());
+    assert!(((x1 - x0) / scale - 24.0).abs() < 0.1);
+    assert!(((y1 - y0) / scale - 24.0).abs() < 0.1);
+    node(&mut host, "listItem", Some("p · 5.18 · 4"));
     host.mouse_move(
-        f64::from(point.pos.x + 8.0),
-        f64::from(point.pos.y),
+        f64::from(point.pos.x),
+        f64::from(point.pos.y + 8.0),
         None,
         "",
     )
@@ -213,8 +288,23 @@ fn scatter_hover_picks_the_nearest_point_within_twelve_pixels() {
         })
     );
     host.mouse_move(
-        f64::from(point.pos.x + 13.0),
-        f64::from(point.pos.y),
+        f64::from(neighbor.pos.x),
+        f64::from(neighbor.pos.y + 8.0),
+        None,
+        "",
+    )
+    .unwrap();
+    host.flush();
+    assert_eq!(
+        hover(&mut host, &view),
+        Some(Hover::Point {
+            series: 0,
+            index: 2
+        })
+    );
+    host.mouse_move(
+        f64::from(neighbor.pos.x),
+        f64::from(neighbor.pos.y + 13.0),
         None,
         "",
     )

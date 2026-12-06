@@ -1,6 +1,6 @@
 //! CMP-024 A1: every chart kind (grouped bars, stacked bars, horizontal bars, line, area,
-//! scatter) with two series, an empty chart, a constant-value chart and a missing-sample chart.
-//! Hover any chart to read its category (or nearest scatter point) in the readout row above it.
+//! scatter) with two series, an empty chart, gaps, and tiny, zero and unmetered measurements.
+//! Hover a category or scatter point to inspect it in the readout above the chart.
 
 use vespertine::{
     App, AppContext as _, Bounds, Context, IntoElement, ParentElement, Render, Styled, Window,
@@ -67,12 +67,22 @@ fn charts() -> Vec<(&'static str, Chart)> {
         ("scatter", scatter),
         ("empty", Chart::new().height(130.0)),
         (
-            "constant",
+            "tiny, zero and unmetered",
             Chart::new()
                 .height(130.0)
-                .x(days())
-                .and_then(|c| c.series(vec![Series::new("flat").values(vec![Some(5.0); 6])]))
-                .expect("valid constant chart"),
+                .x(["Tiny", "Zero", "Unmetered", "Tall"]
+                    .map(str::to_owned)
+                    .into())
+                .and_then(|chart| {
+                    chart.series(vec![Series::new("Elapsed").values(vec![
+                        Some(0.0025),
+                        Some(0.0),
+                        None,
+                        Some(200.0),
+                    ])])
+                })
+                .expect("valid measurements")
+                .format(ms),
         ),
         (
             "missing samples",

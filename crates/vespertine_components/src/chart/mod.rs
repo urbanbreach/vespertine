@@ -3,10 +3,11 @@
 //! A [`Chart`] descriptor (bars, horizontal bars, lines, areas and scatter plots with named
 //! series, category and numeric axes) is shown by a [`ChartView`] on the framework's canvas.
 //! Axis fitting ([`scale`]), the measured layout [`Plan`] (plot rectangle, ticks, label
-//! stride, marks) and hover hit testing are pure and share one plot rectangle; the view builds
-//! the plan in prepaint and paints from it. Colors come from theme roles and the replaceable
-//! [`SeriesPalette`]. Hover reports the hovered category or nearest scatter point in a
-//! reserved readout row, so it never changes the layout.
+//! stride, marks) and hit testing are pure; the view builds the plan in prepaint and paints from
+//! it. Plot categories and scatter points can be inspected with the pointer or through the
+//! accessibility tree without reaching their painted pixels. The reserved readout row shows
+//! missing values as “No data”, separate from a measured zero. Colors come from theme roles
+//! and the replaceable [`SeriesPalette`].
 
 mod format;
 mod model;

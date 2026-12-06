@@ -93,6 +93,13 @@ impl Rect {
     fn is_finite(&self) -> bool {
         self.x.is_finite() && self.y.is_finite() && self.w.is_finite() && self.h.is_finite()
     }
+
+    fn contains(&self, point: Pt) -> bool {
+        point.x >= self.x
+            && point.x <= self.right()
+            && point.y >= self.y
+            && point.y <= self.bottom()
+    }
 }
 
 /// Horizontal anchoring of a label at its anchor point.
@@ -188,7 +195,7 @@ pub struct ScatterPoint {
 }
 
 /// What the pointer is over.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Hover {
     /// A category of a bar, line or area chart.
     Category(usize),
@@ -417,9 +424,38 @@ impl Plan {
         }
     }
 
+    // Category inspection spans the canvas on the value axis, regardless of mark size or gaps.
+    pub(super) fn category_target(&self, index: usize) -> Rect {
+        if self.horizontal {
+            let band = self.band_rect(index);
+            return Rect::new(self.bounds.x, band.y, self.bounds.w, band.h);
+        }
+        let (left, right) = if self.kind == ChartKind::Bar || self.n == 1 {
+            let band = self.band_rect(index);
+            (band.x, band.right())
+        } else {
+            let center = self.category_x(index);
+            let half = self.plot.w / (self.n - 1) as f32 / 2.0;
+            (
+                (center - half).max(self.plot.x),
+                (center + half).min(self.plot.right()),
+            )
+        };
+        Rect::new(left, self.bounds.y, right - left, self.bounds.h)
+    }
+
+    // AccessKit uses rectangles; pointer picking uses distance within the same radius.
+    pub(super) fn point_target(&self, point: ScatterPoint) -> Option<Rect> {
+        let left = (point.pos.x - PICK_RADIUS).max(self.bounds.x);
+        let top = (point.pos.y - PICK_RADIUS).max(self.bounds.y);
+        let right = (point.pos.x + PICK_RADIUS).min(self.bounds.right());
+        let bottom = (point.pos.y + PICK_RADIUS).min(self.bounds.bottom());
+        (left < right && top < bottom).then_some(Rect::new(left, top, right - left, bottom - top))
+    }
+
     /// Resolves the pointer to a hover target.
     pub fn hover(&self, chart: &Chart, pointer: Pt) -> Option<Hover> {
-        if !pointer.is_finite() {
+        if !self.paintable || !self.bounds.contains(pointer) {
             return None;
         }
         if self.kind == ChartKind::Scatter {
@@ -607,19 +643,23 @@ impl Plan {
         } else {
             chart.series.len().max(1)
         };
-        let bar = (inner / groups as f32).max(1.0);
-        let gap = if groups > 1 && !stacked { 1.0 } else { 0.0 };
+        let bar = inner / groups as f32;
+        let gap = if groups > 1 {
+            (bar / 2.0).min(1.0)
+        } else {
+            0.0
+        };
+        let thickness = bar - gap;
         let (lo, hi) = (self.value_domain.lo, self.value_domain.hi);
         let baseline = 0.0f64.clamp(lo, hi);
         for i in 0..self.n {
             let start = band * i as f32 + (band - inner) / 2.0;
             let (mut positive, mut negative) = (0.0f64, 0.0f64);
             for (s, series) in chart.series.iter().enumerate() {
-                let Some(value) = series.value_at(i) else {
+                let Some(value) = series.value_at(i).filter(|value| *value != 0.0) else {
                     continue;
                 };
                 let offset = if stacked { 0.0 } else { bar * s as f32 };
-                let thickness = (bar - gap).max(0.0);
                 let (from, to) = if stacked {
                     if value >= 0.0 {
                         let from = positive;
@@ -640,7 +680,7 @@ impl Plan {
                     let (a, b) = (self.value_y(from), self.value_y(to));
                     Rect::new(plot.x + start + offset, a.min(b), thickness, (b - a).abs())
                 };
-                if rect.is_finite() {
+                if rect.is_finite() && rect.w > 0.0 && rect.h > 0.0 {
                     self.marks.push(Mark::Bar {
                         rect,
                         series: s,
@@ -783,6 +823,27 @@ mod tests {
             panic!()
         };
         assert!((second.x - first.x - (first.w + 1.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn dense_grouped_bars_stay_in_their_category() {
+        let mut values = vec![None; 64];
+        values[0] = Some(3.0);
+        let chart = Chart::new()
+            .series(vec![
+                Series::new("a").values(values.clone()),
+                Series::new("b").values(values),
+            ])
+            .unwrap();
+        let plan = Plan::build(&chart, Rect::new(0.0, 0.0, 52.0, 160.0), 1.0, &|_| 0.0);
+        let first_band_end = plan.plot.x + plan.plot.w / 64.0;
+        assert_eq!(plan.marks.len(), 2);
+        for mark in plan.marks {
+            let Mark::Bar { rect, .. } = mark else {
+                panic!("expected a bar");
+            };
+            assert!(rect.w > 0.0 && rect.x >= plan.plot.x && rect.right() <= first_band_end);
+        }
     }
 
     #[test]

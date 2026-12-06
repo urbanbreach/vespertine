@@ -1,19 +1,22 @@
 //! The chart view: readout row, plot canvas and hover (CMP-024 R9, R13-R17).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use vespertine::{
-    App, Bounds, ContentMask, Context, Corners, ElementId, FontWeight, Hsla, InteractiveElement,
-    IntoElement, LineCap, LineJoin, MouseMoveEvent, ParentElement, PathBuilder, PathStyle, Pixels,
-    Point, Render, RenderOnce, SharedString, StatefulInteractiveElement, StrokeOptions, Styled,
-    Subscription, TextAlign, TextRun, Window, canvas, div, fill, point, px, size,
+    A11ySubtreeBuilder, App, Bounds, ContentMask, Context, Corners, ElementId, FontWeight, Hsla,
+    InteractiveElement, IntoElement, LineCap, LineJoin, MouseMoveEvent, ParentElement, PathBuilder,
+    PathStyle, Pixels, Point, Render, RenderOnce, SharedString, StatefulInteractiveElement,
+    StrokeOptions, Styled, Subscription, TextAlign, TextRun, Window, accesskit, canvas, div, fill,
+    point, px, size,
 };
 use vespertine_theme::appearance;
 use vespertine_theme::theme::{Appearance, ThemeRegistry, ThemeVariant};
 
-use super::model::{Chart, ChartKind};
+use super::model::{Chart, ChartKind, Series};
 use super::palette::SeriesPalette;
 use super::plan::{
     AREA_ALPHA, HAlign, HOVER_BAND_RADIUS, HOVER_DOT_RADIUS, Hover, LINE_WIDTH, Label, Mark, Plan,
@@ -24,6 +27,7 @@ use super::plan::{
 pub const READOUT_HEIGHT: f32 = 18.0;
 /// Gap between the readout row and the plot.
 pub const READOUT_GAP: f32 = 8.0;
+const NO_DATA: &str = "No data";
 const READOUT_TEXT: f32 = 12.0;
 
 /// The theme roles a chart paints with.
@@ -100,7 +104,7 @@ pub struct LegendEntry {
     pub series: usize,
     /// Series name.
     pub name: String,
-    /// The formatted value at the hovered category, when the series has one.
+    /// The formatted value or “No data” at the hovered category, absent otherwise.
     pub value: Option<String>,
 }
 
@@ -111,6 +115,22 @@ pub struct Readout {
     pub head: Option<String>,
     /// Legend entries.
     pub entries: Vec<LegendEntry>,
+}
+
+fn category_value(chart: &Chart, series: &Series, index: usize) -> Cow<'static, str> {
+    series
+        .value_at(index)
+        .map_or(Cow::Borrowed(NO_DATA), |value| {
+            Cow::Owned(chart.format.format_sample(value))
+        })
+}
+
+fn point_readout(chart: &Chart, (x, y): (f64, f64)) -> String {
+    format!(
+        "{} \u{b7} {}",
+        chart.x_format.format_sample(x),
+        chart.format.format_sample(y)
+    )
 }
 
 /// Computes the readout of `chart` for the hover state.
@@ -125,13 +145,7 @@ pub fn readout(chart: &Chart, hover: Option<Hover>) -> Readout {
             .series
             .get(series)
             .and_then(|s| s.points.get(index))
-            .map(|&(x, y)| {
-                format!(
-                    "{} \u{b7} {}",
-                    chart.x_format.format(x),
-                    chart.format.format(y)
-                )
-            }),
+            .map(|&point| point_readout(chart, point)),
         None => None,
     };
     let any_named = chart.series.iter().any(|series| !series.name.is_empty());
@@ -144,15 +158,77 @@ pub fn readout(chart: &Chart, hover: Option<Hover>) -> Readout {
             .map(|(index, series)| LegendEntry {
                 series: index,
                 name: series.name.clone(),
-                value: category
-                    .and_then(|c| series.value_at(c))
-                    .map(|value| chart.format.format(value)),
+                value: category.map(|c| category_value(chart, series, c).into_owned()),
             })
             .collect()
     } else {
         Vec::new()
     };
     Readout { head, entries }
+}
+
+fn chart_accessibility(
+    builder: &mut A11ySubtreeBuilder<'_>,
+    chart: &Chart,
+    plan: &Plan,
+    scale: f32,
+) {
+    if !plan.paintable {
+        return;
+    }
+    let mut add_sample = |target, bounds: Rect, label| {
+        let mut node = accesskit::Node::new(accesskit::Role::ListItem);
+        node.set_label(label);
+        node.set_bounds(accesskit::Rect {
+            x0: f64::from(bounds.x * scale),
+            y0: f64::from(bounds.y * scale),
+            x1: f64::from(bounds.right() * scale),
+            y1: f64::from(bounds.bottom() * scale),
+        });
+        builder.push_child(builder.synthetic_node_id(target), node);
+    };
+    if chart.kind == ChartKind::Scatter {
+        for &point in &plan.points {
+            let Some(bounds) = plan.point_target(point) else {
+                continue;
+            };
+            let series = &chart.series[point.series];
+            let values = point_readout(chart, series.points[point.index]);
+            let label = if series.name.is_empty() {
+                values
+            } else {
+                format!("{} · {values}", series.name)
+            };
+            add_sample(
+                Hover::Point {
+                    series: point.series,
+                    index: point.index,
+                },
+                bounds,
+                label,
+            );
+        }
+    } else {
+        for index in 0..plan.n {
+            let mut label = chart
+                .x
+                .get(index)
+                .filter(|label| !label.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("Category {}", index + 1));
+            for (series_index, series) in chart.series.iter().enumerate() {
+                label.push_str(" · ");
+                if !series.name.is_empty() {
+                    label.push_str(&series.name);
+                    label.push_str(": ");
+                } else if chart.series.len() > 1 {
+                    let _ = write!(label, "Series {}: ", series_index + 1);
+                }
+                label.push_str(&category_value(chart, series, index));
+            }
+            add_sample(Hover::Category(index), plan.category_target(index), label);
+        }
+    }
 }
 
 /// A chart view: owns the descriptor, the hover state and the most recent plan.
@@ -460,6 +536,9 @@ impl Render for ChartView {
         let plan_cell = self.plan.clone();
         let paint_chart = chart.clone();
         let paint_colors = colors.clone();
+        let accessible_plan = self.plan.clone();
+        let accessible_chart = chart.clone();
+        let device_scale = window.scale_factor();
 
         let mut row = div()
             .items_center()
@@ -535,6 +614,13 @@ impl Render for ChartView {
         div().flex().flex_col().w_full().child(row).child(
             div()
                 .id("chart-plot")
+                .role(accesskit::Role::List)
+                .aria_label("Chart data")
+                .a11y_synthetic_children(move |builder| {
+                    if let Some(plan) = accessible_plan.borrow().as_ref() {
+                        chart_accessibility(builder, &accessible_chart, plan, device_scale);
+                    }
+                })
                 .relative()
                 .w_full()
                 .h(px(chart.height))
@@ -616,8 +702,7 @@ mod tests {
         let hovered = readout(&chart, Some(Hover::Category(1)));
         assert_eq!(hovered.head.as_deref(), Some("Tue"));
         assert_eq!(hovered.entries[0].value.as_deref(), Some("2.50"));
-        // A gap shows no value for its series.
-        assert_eq!(hovered.entries[1].value, None);
+        assert_eq!(hovered.entries[1].value.as_deref(), Some("No data"));
     }
 
     #[test]

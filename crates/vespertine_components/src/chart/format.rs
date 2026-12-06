@@ -55,31 +55,46 @@ impl NumberFormat {
     /// Renders `value`: grouped integer part, sign before the prefix, the unit after one space
     /// unless it is empty or starts with `%`. Non-finite values render as an empty string.
     pub fn format(&self, value: f64) -> String {
+        self.format_number(value, false)
+    }
+
+    pub(super) fn format_sample(&self, value: f64) -> String {
+        self.format_number(value, true)
+    }
+
+    fn format_number(&self, value: f64, sample: bool) -> String {
         if !value.is_finite() {
             return String::new();
         }
         let decimals = self.decimals_for(value);
         let digits = format!("{:.*}", decimals, value.abs());
-        let (integer, fraction) = match digits.split_once('.') {
-            Some((integer, fraction)) => (integer, Some(fraction)),
-            None => (digits.as_str(), None),
-        };
         let nonzero = digits.bytes().any(|byte| matches!(byte, b'1'..=b'9'));
+        let scientific = sample && value != 0.0 && !nonzero;
         let mut text = String::new();
-        if value < 0.0 && nonzero {
+        if value < 0.0 && (nonzero || scientific) {
             text.push('-');
         }
         text.push_str(&self.prefix);
-        let first_group = integer.len() % 3;
-        for (index, digit) in integer.chars().enumerate() {
-            if index != 0 && index % 3 == first_group {
-                text.push(',');
+        if scientific {
+            // Report a tiny measurement, not a rounded zero.
+            use std::fmt::Write as _;
+            let _ = write!(text, "{:e}", value.abs());
+        } else {
+            let (integer, fraction) = match digits.split_once('.') {
+                Some((integer, fraction)) => (integer, Some(fraction)),
+                None => (digits.as_str(), None),
+            };
+            let first_group = integer.len() % 3;
+            for (index, digit) in integer.chars().enumerate() {
+                if index != 0 && index % 3 == first_group {
+                    text.push(',');
+                }
+                text.push(digit);
             }
-            text.push(digit);
-        }
-        if let Some(fraction) = fraction {
-            text.push('.');
-            text.push_str(fraction);
+            if let Some(fraction) = fraction {
+                text.push('.');
+                text.push_str(fraction);
+            }
         }
         if !self.unit.is_empty() {
             if !self.unit.starts_with('%') {
